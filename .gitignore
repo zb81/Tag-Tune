@@ -1,0 +1,7 @@
+/target
+/dist
+
+# Local secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
