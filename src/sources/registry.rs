@@ -51,9 +51,9 @@ impl SourceRegistry {
             .iter()
             .filter(|entry| {
                 if metadata {
-                    entry.metadata.is_some()
+                    entry.metadata.is_some() && entry.descriptor.capabilities.metadata
                 } else {
-                    entry.lyrics.is_some()
+                    entry.lyrics.is_some() && entry.descriptor.capabilities.lyrics
                 }
             })
             .map(|entry| &entry.descriptor)
@@ -73,28 +73,36 @@ impl SourceRegistry {
     pub fn metadata(&self, id: &SourceId) -> Option<&dyn MetadataProvider> {
         self.entries
             .iter()
-            .find(|entry| &entry.descriptor.id == id)
+            .find(|entry| {
+                &entry.descriptor.id == id && entry.descriptor.capabilities.metadata
+            })
             .and_then(|entry| entry.metadata.as_deref())
     }
 
     pub fn metadata_arc(&self, id: &SourceId) -> Option<Arc<dyn MetadataProvider>> {
         self.entries
             .iter()
-            .find(|entry| &entry.descriptor.id == id)
+            .find(|entry| {
+                &entry.descriptor.id == id && entry.descriptor.capabilities.metadata
+            })
             .and_then(|entry| entry.metadata.clone())
     }
 
     pub fn lyrics(&self, id: &SourceId) -> Option<&dyn LyricProvider> {
         self.entries
             .iter()
-            .find(|entry| &entry.descriptor.id == id)
+            .find(|entry| {
+                &entry.descriptor.id == id && entry.descriptor.capabilities.lyrics
+            })
             .and_then(|entry| entry.lyrics.as_deref())
     }
 
     pub fn lyrics_arc(&self, id: &SourceId) -> Option<Arc<dyn LyricProvider>> {
         self.entries
             .iter()
-            .find(|entry| &entry.descriptor.id == id)
+            .find(|entry| {
+                &entry.descriptor.id == id && entry.descriptor.capabilities.lyrics
+            })
             .and_then(|entry| entry.lyrics.clone())
     }
 
@@ -289,6 +297,35 @@ mod tests {
         assert_eq!(
             registry.resolve_lyrics_source(&SourceId::new("netease")),
             SourceId::new("netease")
+        );
+    }
+
+    #[test]
+    fn capability_flags_gate_registry_membership() {
+        let mut desc = descriptor("ghost", 0, true, true);
+        desc.capabilities.metadata = false;
+        desc.capabilities.lyrics = false;
+        let provider_desc = desc.clone();
+        let registry = SourceRegistry::new(vec![SourceEntry {
+            descriptor: desc,
+            metadata: Some(Arc::new(FakeMetadata {
+                descriptor: provider_desc.clone(),
+            })),
+            lyrics: Some(Arc::new(FakeLyric {
+                descriptor: provider_desc,
+            })),
+        }]);
+        assert!(registry.metadata_sources().is_empty());
+        assert!(registry.lyric_sources().is_empty());
+        assert!(registry.metadata(&SourceId::new("ghost")).is_none());
+        assert!(registry.lyrics(&SourceId::new("ghost")).is_none());
+        assert_eq!(
+            registry.resolve_metadata_source(&SourceId::new("ghost")),
+            SourceId::new("musicbrainz")
+        );
+        assert_eq!(
+            registry.resolve_lyrics_source(&SourceId::new("ghost")),
+            SourceId::new("lrclib")
         );
     }
 

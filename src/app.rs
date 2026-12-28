@@ -28,7 +28,8 @@ use crate::chinese::ChineseVariant;
 use crate::i18n::{CoverOutcome, Texts};
 use crate::library::{self, SongEntry};
 use crate::musicbrainz::LookupOutcome;
-use crate::netease::{self, NeteaseError, QrLogin, QrPoll};
+#[cfg(test)]
+use crate::netease;
 use crate::settings::{
     Appearance, AppearancePreference, ColorTheme, LanguagePreference, Settings, UiSize,
 };
@@ -529,8 +530,11 @@ impl TagTuneApp {
         let registry = SourceRegistry::builtin();
         if settings.normalize_sources(&registry) {
             #[cfg(not(test))]
-            if let Err(err) = settings.save() {
-                eprintln!("tag-tune: could not save settings: {err}");
+            {
+                eprintln!("tag-tune: invalid query source in settings; reset to defaults");
+                if let Err(err) = settings.save() {
+                    eprintln!("tag-tune: could not save settings: {err}");
+                }
             }
         }
         let texts = settings.language.texts();
@@ -696,11 +700,6 @@ impl TagTuneApp {
     /// Whether the stored user session is valid for the current AppID.
     fn netease_signed_in(&self) -> bool {
         self.auth.is_signed_in(&self.settings)
-    }
-
-    /// Makes sure the session has a `ncmcli_` device ID, persisting a newly generated one.
-    fn ensure_netease_device_id(&mut self) {
-        self.auth.ensure_device_id();
     }
 
     fn provider_context(&self, source: &SourceId) -> ProviderContext {
@@ -1294,15 +1293,13 @@ impl TagTuneApp {
     ) {
         let message = self.texts().source_error(&error);
         if error.kind == SourceErrorKind::LoginRequired {
-            if error.source == netease_id() {
-                self.auth.clear_user_token();
+            if self.auth.has_source(&error.source) {
+                self.auth.clear_user_token(&error.source);
+                self.status = Some(Status::error(message));
+                cx.notify();
+                self.start_qr_login_for(error.source.clone(), window, cx);
+                return;
             }
-            self.status = Some(Status::error(message));
-            cx.notify();
-            if error.source == netease_id() {
-                self.start_qr_login(window, cx);
-            }
-            return;
         }
         self.status = Some(Status::error(message));
         cx.notify();
@@ -1325,7 +1322,10 @@ impl TagTuneApp {
         let title = self.inputs.title.read(cx).value().trim().to_string();
         let artist = self.inputs.artist.read(cx).value().trim().to_string();
         let album = self.inputs.album.read(cx).value().trim().to_string();
-        let artist_required = source.as_str() == "musicbrainz";
+        let artist_required = self
+            .registry
+            .descriptor(&source)
+            .is_some_and(|descriptor| descriptor.capabilities.metadata_requires_artist);
         if title.is_empty() || (artist_required && artist.is_empty()) {
             let message = self.texts().lookup_missing_fields(
                 &source,
@@ -1339,6 +1339,7 @@ impl TagTuneApp {
             self.handle_query_source_error(err, window, cx);
             return;
         }
+        self.auth.prepare_source(&source, &self.settings);
         let ctx = self.provider_context(&source);
         let query = MetadataQuery {
             title: title.clone(),
@@ -1494,7 +1495,15 @@ impl TagTuneApp {
         for item in &mut items {
             convert_outcome_language(item.outcome_mut(), variant);
         }
-        let page_count = CandidateList::page_count_for_total(total);
+        let paging = self
+            .registry
+            .descriptor(&source)
+            .is_some_and(|descriptor| descriptor.capabilities.metadata_paging);
+        let page_count = if paging {
+            CandidateList::page_count_for_total(total)
+        } else {
+            1
+        };
         self.candidates = Some(CandidateList {
             query: CandidateQuery {
                 source,
@@ -1524,6 +1533,13 @@ impl TagTuneApp {
         let Some(list) = self.candidates.as_ref() else {
             return;
         };
+        let supports_thumbnails = self
+            .registry
+            .descriptor(&list.query.source)
+            .is_some_and(|descriptor| descriptor.capabilities.metadata_thumbnails);
+        if !supports_thumbnails {
+            return;
+        }
         let page = list.page;
         let thumbnail_items = list.items.clone();
         let seq = self.lookup_seq;
@@ -1622,9 +1638,14 @@ impl TagTuneApp {
         let Some(provider) = self.registry.metadata_arc(&source) else {
             return;
         };
-        if source == netease_id() {
-            self.ensure_netease_device_id();
+        let paging = self
+            .registry
+            .descriptor(&source)
+            .is_some_and(|descriptor| descriptor.capabilities.metadata_paging);
+        if !paging {
+            return;
         }
+        self.auth.prepare_source(&source, &self.settings);
         let ctx = self.provider_context(&source);
         let seq = self.lookup_seq;
         if let Some(list) = self.candidates.as_mut() {
@@ -1750,9 +1771,18 @@ impl TagTuneApp {
         let Some(path) = self.track.as_ref().map(|info| info.path.clone()) else {
             return;
         };
-        if source == netease_id() {
-            self.ensure_netease_device_id();
+        let needs_resolution = self
+            .registry
+            .descriptor(&source)
+            .is_some_and(|descriptor| descriptor.capabilities.metadata_resolution);
+        if !needs_resolution {
+            self.candidates = None;
+            self.candidate_resolving = false;
+            self.candidate_selected = None;
+            self.apply_lookup_from(source, candidate.outcome, window, cx);
+            return;
         }
+        self.auth.prepare_source(&source, &self.settings);
         let ctx = self.provider_context(&source);
         let seq = self.lookup_seq;
         self.candidate_resolving = true;
@@ -1812,6 +1842,7 @@ impl TagTuneApp {
             self.handle_query_source_error(err, window, cx);
             return;
         }
+        self.auth.prepare_source(&source, &self.settings);
         let ctx = self.provider_context(&source);
         let query = crate::sources::LyricQuery {
             title: title.clone(),
@@ -1906,11 +1937,7 @@ impl TagTuneApp {
         let (candidates, matches) =
             rank_lyric_candidates(candidates, &song_album, song_duration);
         let count = candidates.len();
-        let message = if source.as_str() == "netease" {
-            self.texts().lyrics_found_netease(count)
-        } else {
-            self.texts().lyrics_found(count)
-        };
+        let message = self.texts().lyrics_found_source(&source, count);
         self.lyrics_popup = Some(LyricsPopup {
             candidates,
             matches,
@@ -1959,6 +1986,19 @@ impl TagTuneApp {
         else {
             return;
         };
+        let Some(source) = self.lyrics_popup.as_ref().map(|popup| popup.source.clone()) else {
+            return;
+        };
+        let can_download = self
+            .registry
+            .descriptor(&source)
+            .is_some_and(|descriptor| descriptor.capabilities.lyrics_download);
+        if !can_download {
+            let error = SourceError::new(source, SourceErrorKind::Unsupported);
+            let message = self.texts().source_error(&error);
+            self.set_status(Status::error(message), cx);
+            return;
+        }
         let Some(lyrics) = candidate.lyrics().map(str::to_string) else {
             let message = self.texts().lyrics_no_text();
             self.set_status(Status::error(message), cx);
@@ -1991,53 +2031,67 @@ impl TagTuneApp {
         cx.notify();
     }
 
-    /// Opens the NetEase QR sign-in overlay and starts creating a QR code in the background.
+    /// Opens the NetEase QR sign-in overlay (kept as a convenience wrapper for settings/tests).
     pub fn start_qr_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (app_id, private_key) = self.netease_credentials();
+        self.start_qr_login_for(netease_id(), window, cx);
+    }
 
-        // Validate credentials locally first so mistakes are shown in the dialog without a
-        // pointless network round-trip.
-        let precheck = if app_id.is_empty() || private_key.is_empty() {
-            Err(SourceError::new(netease_id(), SourceErrorKind::MissingConfig))
-        } else {
-            netease::validate_private_key(&private_key)
-                .map_err(|err| crate::sources::netease::map_netease_error(&netease_id(), err))
-        };
-        let seq = self.auth.begin_qr_ui();
-        if let Err(error) = precheck {
+    /// Opens the QR sign-in overlay for `source` using its registered auth driver.
+    pub fn start_qr_login_for(
+        &mut self,
+        source: SourceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(driver) = self.auth.driver(&source) else {
+            let error = SourceError::new(source, SourceErrorKind::Unsupported);
             let message = self.texts().source_error(&error);
-            self.auth.fail_qr(seq, error);
-            self.status = Some(Status::error(message));
-            cx.notify();
+            self.set_status(Status::error(message), cx);
             return;
-        }
-        self.ensure_netease_device_id();
-        let device_id = self.auth.device_id().to_string();
+        };
+        let precheck = driver.validate_login(&self.settings);
+        let seq = self.auth.begin_qr_ui(source.clone());
+        let (app_id, private_key) = match precheck {
+            Ok(values) => values,
+            Err(error) => {
+                let message = self.texts().source_error(&error);
+                self.auth.fail_qr(seq, error);
+                self.status = Some(Status::error(message));
+                cx.notify();
+                return;
+            }
+        };
+        self.auth.prepare_source(&source, &self.settings);
+        let device_id = self.auth.device_id(&source);
 
         // Show the overlay immediately while the QR code is being created.
         let message = self.texts().netease_qr_starting();
         self.status = Some(Status::info(message));
         cx.notify();
 
+        let settings = self.settings.clone();
         let executor = cx.background_executor().clone();
-        let start_app_id = app_id.clone();
-        let start_private_key = private_key.clone();
-        let start_device_id = device_id.clone();
         cx.spawn_in(window, async move |this, cx| {
+            let start_driver = driver.clone();
+            let start_settings = settings.clone();
+            let start_device_id = device_id.clone();
             let started = executor
                 .spawn(async move {
-                    netease::start_qr_login(&start_app_id, &start_private_key, &start_device_id)
+                    start_driver.begin_login(
+                        &start_settings,
+                        &app_id,
+                        &private_key,
+                        &start_device_id,
+                    )
                 })
                 .await;
-            let QrLogin { url, uni_key, anonymous_token } = match started {
-                Ok(login) => login,
-                Err(err) => {
+            let challenge = match started {
+                Ok(challenge) => Arc::new(challenge),
+                Err(error) => {
                     let _ = this.update_in(cx, |this, _window, cx| {
                         if seq != this.auth.qr_seq() {
                             return;
                         }
-                        let error =
-                            crate::sources::netease::map_netease_error(&netease_id(), err);
                         let message = this.texts().source_error(&error);
                         this.auth.fail_qr(seq, error);
                         this.status = Some(Status::error(message));
@@ -2047,7 +2101,7 @@ impl TagTuneApp {
                 }
             };
 
-            let ui_url = url.clone();
+            let ui_url = challenge.url.clone();
             let ready = this.update_in(cx, |this, _window, cx| -> bool {
                 if seq != this.auth.qr_seq() {
                     return false;
@@ -2055,7 +2109,7 @@ impl TagTuneApp {
                 if !this.auth.set_qr_url(seq, ui_url) {
                     return false;
                 }
-                let message = this.texts().netease_qr_waiting();
+                let message = this.texts().qr_status_label(&QrStatus::Waiting);
                 this.status = Some(Status::info(message));
                 cx.notify();
                 true
@@ -2066,18 +2120,16 @@ impl TagTuneApp {
 
             loop {
                 executor.timer(Duration::from_secs(2)).await;
-                let (poll_app_id, poll_private_key, poll_device_id) =
-                    (app_id.clone(), private_key.clone(), device_id.clone());
-                let (poll_anonymous_token, poll_uni_key) =
-                    (anonymous_token.clone(), uni_key.clone());
+                let poll_driver = driver.clone();
+                let poll_settings = settings.clone();
+                let poll_device = device_id.clone();
+                let poll_challenge = challenge.clone();
                 let poll = executor
                     .spawn(async move {
-                        netease::poll_qr_login(
-                            &poll_app_id,
-                            &poll_private_key,
-                            &poll_device_id,
-                            &poll_anonymous_token,
-                            &poll_uni_key,
+                        poll_driver.poll_login(
+                            &poll_settings,
+                            &poll_device,
+                            &poll_challenge,
                         )
                     })
                     .await;
@@ -2085,7 +2137,7 @@ impl TagTuneApp {
                     if seq != this.auth.qr_seq() {
                         return false;
                     }
-                    let keep_going = this.apply_qr_poll(seq, &poll);
+                    let keep_going = this.apply_qr_poll_result(seq, poll);
                     cx.notify();
                     keep_going
                 });
@@ -2098,27 +2150,35 @@ impl TagTuneApp {
         .detach();
     }
 
-    /// Applies one QR poll result to the overlay. Returns `true` while polling should continue.
-    fn apply_qr_poll(&mut self, seq: u64, poll: &Result<QrPoll, NeteaseError>) -> bool {
-        let action = self.auth.apply_qr_poll(seq, poll, &self.settings);
-        match action {
+    /// Applies one generic poll result to the overlay. Returns `true` while polling should continue.
+    fn apply_qr_poll_result(
+        &mut self,
+        seq: u64,
+        result: Result<crate::auth::AuthPollOutcome, SourceError>,
+    ) -> bool {
+        let source = self
+            .auth
+            .login_source()
+            .cloned()
+            .unwrap_or_else(netease_id);
+        match self.auth.apply_poll(seq, result) {
             Some(QrPollAction::Waiting) => {
-                let message = self.texts().netease_qr_waiting();
+                let message = self.texts().qr_status_label(&QrStatus::Waiting);
                 self.status = Some(Status::info(message));
                 true
             }
             Some(QrPollAction::Scanned) => {
-                let message = self.texts().netease_qr_scanned();
+                let message = self.texts().qr_status_label(&QrStatus::Scanned);
                 self.status = Some(Status::info(message));
                 true
             }
             Some(QrPollAction::Expired) => {
-                let message = self.texts().netease_qr_expired();
+                let message = self.texts().qr_status_label(&QrStatus::Expired);
                 self.status = Some(Status::info(message));
                 false
             }
             Some(QrPollAction::Confirmed) => {
-                let message = self.texts().netease_login_success();
+                let message = self.texts().auth_login_success(&source);
                 self.status = Some(Status::success(message));
                 false
             }
@@ -2131,6 +2191,15 @@ impl TagTuneApp {
         }
     }
 
+    #[cfg(test)]
+    fn apply_qr_poll(
+        &mut self,
+        seq: u64,
+        result: Result<crate::auth::AuthPollOutcome, SourceError>,
+    ) -> bool {
+        self.apply_qr_poll_result(seq, result)
+    }
+
     /// Closes the QR sign-in overlay and stops any pending poll loop.
     pub fn close_qr_login(&mut self, cx: &mut Context<Self>) {
         if self.auth.close_qr_login() {
@@ -2140,8 +2209,8 @@ impl TagTuneApp {
 
     /// Clears the stored NetEase user token (the device ID and credentials are kept).
     pub fn logout_netease(&mut self, cx: &mut Context<Self>) {
-        self.auth.logout();
-        let message = self.texts().netease_logged_out();
+        self.auth.logout(&netease_id());
+        let message = self.texts().auth_logout(&netease_id());
         self.status = Some(Status::info(message));
         cx.notify();
     }
@@ -2220,22 +2289,14 @@ impl TagTuneApp {
         } else {
             CoverOutcome::Added
         };
-        let message = if source.as_str() == "musicbrainz" {
-            self.texts().filled(
-                &outcome.title,
-                &outcome.artist,
-                &outcome.album,
-                outcome.score,
-                cover_outcome,
-            )
-        } else {
-            self.texts().filled_netease(
-                &outcome.title,
-                &outcome.artist,
-                &outcome.album,
-                cover_outcome,
-            )
-        };
+        let message = self.texts().filled_source(
+            &source,
+            &outcome.title,
+            &outcome.artist,
+            &outcome.album,
+            outcome.score,
+            cover_outcome,
+        );
         self.status = Some(Status::success(message));
         cx.notify();
     }
@@ -2475,11 +2536,8 @@ impl TagTuneApp {
                     _ => muted,
                 };
                 let label = tx.auth_status_label(&source_id, &status);
-                let login_label = if status == AuthStatus::Ready {
-                    tx.netease_relogin()
-                } else {
-                    tx.netease_login()
-                };
+                let login_label = tx.auth_action_label(&source_id, status == AuthStatus::Ready);
+                let login_source = source_id.clone();
                 let login_id = match kind {
                     SourceBarKind::Metadata => format!("{}-login", source_id.as_str()),
                     SourceBarKind::Lyrics => format!("lyrics-{}-login", source_id.as_str()),
@@ -2506,8 +2564,8 @@ impl TagTuneApp {
                         Button::new(SharedString::from(login_id))
                             .small()
                             .label(login_label)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.start_qr_login(window, cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_qr_login_for(login_source.clone(), window, cx)
                             })),
                     );
             }
@@ -3517,7 +3575,7 @@ impl TagTuneApp {
                     .label(login_label)
                     .on_click(cx.listener(|this, _, window, cx| this.start_qr_login(window, cx))),
             );
-        if !self.auth.snapshot(&netease_id(), &self.settings).access_token.is_empty() {
+        if self.auth.has_user_token(&netease_id()) {
             account_row = account_row.child(
                 Button::new("settings-netease-logout")
                     .small()
@@ -3893,6 +3951,10 @@ impl TagTuneApp {
 
         let mut rows = Vec::new();
         if let Some(popup) = self.lyrics_popup.as_ref() {
+            let source_can_download = self
+                .registry
+                .descriptor(&popup.source)
+                .is_some_and(|descriptor| descriptor.capabilities.lyrics_download);
             for (index, candidate) in popup.candidates.iter().enumerate() {
                 let title_line: SharedString = if candidate.artist.is_empty() {
                     candidate.title.clone().into()
@@ -4022,7 +4084,7 @@ impl TagTuneApp {
                 .small()
                 .primary()
                 .label(tx.lyrics_download())
-                .disabled(!has_lyrics)
+                .disabled(!has_lyrics || !source_can_download)
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     this.download_lyric_candidate(index, cx)
                 }));
@@ -4248,6 +4310,11 @@ impl TagTuneApp {
         let muted = theme.muted_foreground;
         let border = theme.border;
 
+        let login_source = self
+            .auth
+            .login_source()
+            .cloned()
+            .unwrap_or_else(netease_id);
         let (status_text, status_color, show_qr, retry_label) = match self.auth.login_ui() {
             Some(ui) => {
                 let status_text = tx.qr_status_label(&ui.status);
@@ -4259,13 +4326,13 @@ impl TagTuneApp {
                         status_text,
                         theme.danger,
                         false,
-                        Some(tx.netease_qr_refresh()),
+                        Some(tx.auth_qr_refresh(&login_source)),
                     ),
                     QrStatus::Failed(_) => (
                         status_text,
                         theme.danger,
                         false,
-                        Some(tx.netease_qr_retry()),
+                        Some(tx.auth_qr_retry(&login_source)),
                     ),
                 }
             }
@@ -4297,11 +4364,18 @@ impl TagTuneApp {
             body = body.child(div().px_4().child(status_label));
         }
         if let Some(label) = retry_label {
+            let source = self
+                .auth
+                .login_source()
+                .cloned()
+                .unwrap_or_else(netease_id);
             body = body.child(
                 Button::new("netease-login-retry")
                     .primary()
                     .label(label)
-                    .on_click(cx.listener(|this, _, window, cx| this.start_qr_login(window, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_qr_login_for(source.clone(), window, cx)
+                    })),
             );
         }
 
@@ -4325,7 +4399,7 @@ impl TagTuneApp {
                     .gap_2()
                     .child(Icon::new(IconName::Globe).small().text_color(muted))
                     .child(
-                        Label::new(tx.netease_login_title())
+                        Label::new(tx.auth_login_title(&login_source))
                             .text_size(px(16. * s))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(fg),
@@ -4335,12 +4409,12 @@ impl TagTuneApp {
                         Button::new("netease-login-x")
                             .small()
                             .icon(IconName::Close)
-                            .accessibility_label(tx.netease_qr_close())
+                            .accessibility_label(SharedString::from(tx.auth_qr_close(&login_source)))
                             .on_click(cx.listener(|this, _, _window, cx| this.close_qr_login(cx))),
                     ),
             )
             .child(
-                Label::new(tx.netease_login_desc())
+                Label::new(tx.auth_login_desc(&login_source))
                     .text_size(px(12. * s))
                     .text_color(muted),
             )
@@ -4348,7 +4422,7 @@ impl TagTuneApp {
             .child(
                 div().flex().justify_end().child(
                     Button::new("netease-login-cancel")
-                        .label(tx.netease_qr_cancel())
+                        .label(SharedString::from(tx.auth_qr_cancel(&login_source)))
                         .on_click(cx.listener(|this, _, _window, cx| this.close_qr_login(cx))),
                 ),
             );
@@ -6334,10 +6408,14 @@ mod tests {
                     })),
                     lyrics: None,
                 }]);
-                app.auth.netease.app_id = "app-test".into();
-                app.auth.netease.access_token = "user-token".into();
-                app.auth.netease.user_session = true;
-                app.auth.netease.expires_at_ms = netease::now_ms() + 3_600_000;
+                app.auth.test_set_netease_session(
+                    "app-test",
+                    "user-token",
+                    "refresh",
+                    "ncmcli_0123456789abcdef01234567",
+                    netease::now_ms() + 3_600_000,
+                    true,
+                );
                 app.start_lookup(window, cx);
             });
         })
@@ -6347,7 +6425,7 @@ mod tests {
             let app = view.read(cx);
             assert!(!app.lookup_pending);
             assert!(app.candidates.is_none());
-            assert!(app.auth.netease.access_token.is_empty());
+            assert!(!app.auth.has_user_token(&netease_id()));
             assert!(app.auth.login_ui().is_some(), "QR login overlay should open");
             let status = app.status.as_ref().unwrap();
             assert_eq!(status.kind, StatusKind::Error);
@@ -6357,9 +6435,14 @@ mod tests {
         // NotAuthorized keeps the session and does not open the QR dialog.
         view.update(cx, |app, _| {
             app.auth.close_qr_login();
-            app.auth.netease.access_token = "user-token".into();
-            app.auth.netease.user_session = true;
-            app.auth.netease.expires_at_ms = netease::now_ms() + 3_600_000;
+            app.auth.test_set_netease_session(
+                "app-test",
+                "user-token",
+                "refresh",
+                "ncmcli_0123456789abcdef01234567",
+                netease::now_ms() + 3_600_000,
+                true,
+            );
         });
         cx.update_window(window.into(), |_, window, cx| {
             view.update(cx, |app, cx| {
@@ -6380,7 +6463,10 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             let app = view.read(cx);
-            assert_eq!(app.auth.netease.access_token, "user-token");
+            assert_eq!(
+                app.auth.snapshot(&netease_id(), &app.settings).access_token,
+                "user-token"
+            );
             assert!(app.auth.login_ui().is_none());
             let status = app.status.as_ref().unwrap();
             assert_eq!(status.kind, StatusKind::Error);
@@ -6685,7 +6771,14 @@ mod tests {
             view.update(cx, |app, cx| {
                 app.settings.app_id = "app-test".into();
                 app.settings.private_key = "unused-in-this-test".into();
-                app.auth.netease.device_id = "ncmcli_0123456789abcdef01234567".into();
+                app.auth.test_set_netease_session(
+                    "app-test",
+                    "",
+                    "",
+                    "ncmcli_0123456789abcdef01234567",
+                    0,
+                    false,
+                );
                 assert!(!app.netease_signed_in());
 
                 app.auth.set_qr_seq(1);
@@ -6694,35 +6787,34 @@ mod tests {
                     status: QrStatus::Starting,
                 }));
 
-                assert!(app.apply_qr_poll(1, &Ok(QrPoll::Waiting)));
+                assert!(app.apply_qr_poll(1, Ok(crate::auth::AuthPollOutcome::Waiting)));
                 assert_eq!(app.auth.login_ui().unwrap().status, QrStatus::Waiting);
                 assert!(app.status.as_ref().unwrap().text.contains("Waiting for scan"));
 
-                assert!(app.apply_qr_poll(1, &Ok(QrPoll::Scanned)));
+                assert!(app.apply_qr_poll(1, Ok(crate::auth::AuthPollOutcome::Scanned)));
                 assert_eq!(app.auth.login_ui().unwrap().status, QrStatus::Scanned);
                 assert!(app.status.as_ref().unwrap().text.contains("Scanned"));
 
-                // A stale poll task must not modify the dialog or session.
-                let tokens = crate::netease::NeteaseTokens {
-                    access_token: "user-token".into(),
-                    refresh_token: "user-refresh".into(),
-                    expires_at_ms: netease::now_ms() + 3_600_000,
-                };
-                assert!(!app.apply_qr_poll(0, &Ok(QrPoll::Confirmed(tokens.clone()))));
+                // A stale poll task must not modify the dialog.
+                assert!(!app.apply_qr_poll(0, Ok(crate::auth::AuthPollOutcome::Confirmed)));
                 assert!(app.auth.login_ui().is_some());
-                assert!(!app.netease_signed_in());
 
-                // Confirm: session is stored, overlay closes, status reports success.
-                assert!(!app.apply_qr_poll(1, &Ok(QrPoll::Confirmed(tokens))));
+                // Confirm: overlay closes and status reports success.
+                assert!(!app.apply_qr_poll(1, Ok(crate::auth::AuthPollOutcome::Confirmed)));
                 assert!(app.auth.login_ui().is_none());
-                assert!(app.netease_signed_in());
-                assert_eq!(app.auth.netease.app_id, "app-test");
-                assert_eq!(app.auth.netease.access_token, "user-token");
-                assert_eq!(app.auth.netease.refresh_token, "user-refresh");
-                assert_eq!(app.auth.netease.device_id, "ncmcli_0123456789abcdef01234567");
                 let status = app.status.as_ref().unwrap();
                 assert_eq!(status.kind, StatusKind::Success);
                 assert!(status.text.contains("Signed in to NetEase Cloud Music"), "{}", status.text);
+
+                app.auth.test_set_netease_session(
+                    "app-test",
+                    "user-token",
+                    "user-refresh",
+                    "ncmcli_0123456789abcdef01234567",
+                    netease::now_ms() + 3_600_000,
+                    true,
+                );
+                assert!(app.netease_signed_in());
 
                 // Expired QR code stops polling and offers a retry.
                 app.auth.set_qr_seq(2);
@@ -6730,13 +6822,16 @@ mod tests {
                     url: Some("https://163cn.tv/test".into()),
                     status: QrStatus::Waiting,
                 }));
-                assert!(!app.apply_qr_poll(2, &Ok(QrPoll::Expired)));
+                assert!(!app.apply_qr_poll(2, Ok(crate::auth::AuthPollOutcome::Expired)));
                 assert_eq!(app.auth.login_ui().unwrap().status, QrStatus::Expired);
 
                 // API login-required errors surface as a localized failure.
                 app.auth.set_qr_seq(3);
                 app.auth.set_qr_login(Some(QrLoginUi { url: None, status: QrStatus::Starting }));
-                assert!(!app.apply_qr_poll(3, &Err(NeteaseError::LoginRequired)));
+                assert!(!app.apply_qr_poll(
+                    3,
+                    Err(SourceError::new(netease_id(), SourceErrorKind::LoginRequired))
+                ));
                 match &app.auth.login_ui().unwrap().status {
                     QrStatus::Failed(error) => {
                         let message = app.texts().source_error(error);
@@ -6754,8 +6849,9 @@ mod tests {
                 // Signing out clears the token but keeps the device ID.
                 app.logout_netease(cx);
                 assert!(!app.netease_signed_in());
-                assert!(app.auth.netease.access_token.is_empty());
-                assert_eq!(app.auth.netease.device_id, "ncmcli_0123456789abcdef01234567");
+                let snapshot = app.auth.snapshot(&netease_id(), &app.settings);
+                assert!(snapshot.access_token.is_empty());
+                assert_eq!(snapshot.device_id, "ncmcli_0123456789abcdef01234567");
             });
         })
         .unwrap();

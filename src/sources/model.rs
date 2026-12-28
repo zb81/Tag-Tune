@@ -47,6 +47,7 @@ pub struct SourceCapabilities {
     pub metadata_paging: bool,
     pub metadata_thumbnails: bool,
     pub metadata_resolution: bool,
+    pub metadata_requires_artist: bool,
     pub lyrics_download: bool,
 }
 

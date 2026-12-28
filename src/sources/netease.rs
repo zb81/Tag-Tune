@@ -27,6 +27,7 @@ pub fn descriptor() -> SourceDescriptor {
             metadata_paging: true,
             metadata_thumbnails: true,
             metadata_resolution: true,
+            metadata_requires_artist: false,
             lyrics_download: true,
         },
         auth: Some(AuthKind::QrLogin),
@@ -135,6 +136,9 @@ impl MetadataProvider for NeteaseProvider {
         _ctx: &ProviderContext,
         candidate: &MetadataCandidate,
     ) -> Option<Vec<u8>> {
+        if candidate.source != source_id() {
+            return None;
+        }
         let payload = candidate.payload.downcast_ref::<NeteaseCandidate>()?;
         netease::fetch_thumbnail(payload)
     }

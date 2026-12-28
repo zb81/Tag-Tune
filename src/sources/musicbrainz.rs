@@ -29,6 +29,7 @@ pub fn descriptor() -> SourceDescriptor {
             metadata_paging: true,
             metadata_thumbnails: true,
             metadata_resolution: true,
+            metadata_requires_artist: true,
             ..Default::default()
         },
         auth: None,
@@ -37,18 +38,28 @@ pub fn descriptor() -> SourceDescriptor {
 
 pub fn map_musicbrainz_error(source: &SourceId, message: String) -> SourceError {
     let lower = message.to_lowercase();
-    let kind = if lower.contains("rate limit") || lower.contains("http 429") {
-        SourceErrorKind::RateLimited
-    } else if lower.contains("network error") {
-        SourceErrorKind::Network
-    } else if lower.contains("unexpected") {
-        SourceErrorKind::InvalidResponse
-    } else if message.starts_with("No ") || lower.contains("no close musicbrainz match") {
-        SourceErrorKind::NoMatch
-    } else {
-        SourceErrorKind::Other
-    };
-    SourceError::with_detail(source.clone(), kind, message)
+    if lower.contains("rate limit") || lower.contains("http 429") {
+        return SourceError::new(source.clone(), SourceErrorKind::RateLimited);
+    }
+    if lower.contains("network error") {
+        let detail = message
+            .split_once(": ")
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_default();
+        return SourceError::with_detail(source.clone(), SourceErrorKind::Network, detail);
+    }
+    if lower.contains("unexpected") {
+        let detail = message
+            .split_once("response: ")
+            .or_else(|| message.split_once("response "))
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_default();
+        return SourceError::with_detail(source.clone(), SourceErrorKind::InvalidResponse, detail);
+    }
+    if message.starts_with("No ") || lower.contains("no close musicbrainz match") {
+        return SourceError::with_detail(source.clone(), SourceErrorKind::NoMatch, String::new());
+    }
+    SourceError::with_detail(source.clone(), SourceErrorKind::Other, message)
 }
 
 impl MetadataProvider for MusicBrainzProvider {
@@ -107,6 +118,9 @@ impl MetadataProvider for MusicBrainzProvider {
         _ctx: &ProviderContext,
         candidate: &MetadataCandidate,
     ) -> Option<Vec<u8>> {
+        if candidate.source != source_id() {
+            return None;
+        }
         let payload = candidate.payload.downcast_ref::<MusicBrainzPayload>()?;
         let lookup = LookupCandidate {
             release_id: payload.release_id.clone(),
@@ -192,22 +206,23 @@ mod tests {
     #[test]
     fn maps_musicbrainz_errors() {
         let source = source_id();
-        assert_eq!(
-            map_musicbrainz_error(&source, "MusicBrainz rate limit reached (HTTP 429).".into()).kind,
-            SourceErrorKind::RateLimited
+        let rate =
+            map_musicbrainz_error(&source, "MusicBrainz rate limit reached (HTTP 429).".into());
+        assert_eq!(rate.kind, SourceErrorKind::RateLimited);
+        assert!(rate.detail.is_empty());
+        let network =
+            map_musicbrainz_error(&source, "Network error contacting MusicBrainz: x".into());
+        assert_eq!(network.kind, SourceErrorKind::Network);
+        assert_eq!(network.detail, "x");
+        let invalid = map_musicbrainz_error(
+            &source,
+            "Unexpected MusicBrainz response: invalid JSON: bad".into(),
         );
-        assert_eq!(
-            map_musicbrainz_error(&source, "Network error contacting MusicBrainz: x".into()).kind,
-            SourceErrorKind::Network
-        );
-        assert_eq!(
-            map_musicbrainz_error(&source, "Unexpected MusicBrainz response".into()).kind,
-            SourceErrorKind::InvalidResponse
-        );
-        assert_eq!(
-            map_musicbrainz_error(&source, "No MusicBrainz match found".into()).kind,
-            SourceErrorKind::NoMatch
-        );
+        assert_eq!(invalid.kind, SourceErrorKind::InvalidResponse);
+        assert_eq!(invalid.detail, "invalid JSON: bad");
+        let no_match = map_musicbrainz_error(&source, "No MusicBrainz match found".into());
+        assert_eq!(no_match.kind, SourceErrorKind::NoMatch);
+        assert!(no_match.detail.is_empty());
         assert_eq!(
             map_musicbrainz_error(&source, "other".into()).kind,
             SourceErrorKind::Other

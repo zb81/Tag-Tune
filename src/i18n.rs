@@ -634,6 +634,118 @@ impl Texts {
         }
     }
 
+    pub fn auth_action_label(self, source: &SourceId, ready: bool) -> String {
+        if source.as_str() == "netease" {
+            return if ready { self.netease_relogin() } else { self.netease_login() }.to_string();
+        }
+        let name = self.source_name(source);
+        match self.lang {
+            Language::En => {
+                if ready {
+                    format!("Sign in again to {name}")
+                } else {
+                    format!("Sign in to {name}")
+                }
+            }
+            Language::Zh | Language::ZhHant => {
+                if ready {
+                    self.localized(format!("重新登录{name}"))
+                } else {
+                    self.localized(format!("登录{name}"))
+                }
+            }
+        }
+    }
+
+    pub fn auth_login_success(self, source: &SourceId) -> String {
+        if source.as_str() == "netease" {
+            return self.netease_login_success().to_string();
+        }
+        let name = self.source_name(source);
+        match self.lang {
+            Language::En => format!("Signed in to {name}. You can search now."),
+            Language::Zh | Language::ZhHant => self.localized(format!("{name}登录成功，现在可以搜索了。")),
+        }
+    }
+
+    pub fn auth_logout(self, source: &SourceId) -> String {
+        if source.as_str() == "netease" {
+            return self.netease_logged_out().to_string();
+        }
+        let name = self.source_name(source);
+        match self.lang {
+            Language::En => format!("Signed out of {name}."),
+            Language::Zh | Language::ZhHant => self.localized(format!("已退出{name}。")),
+        }
+    }
+
+    pub fn auth_login_title(self, source: &SourceId) -> String {
+        if source.as_str() == "netease" {
+            return self.netease_login_title().to_string();
+        }
+        let name = self.source_name(source);
+        match self.lang {
+            Language::En => format!("Sign in to {name}"),
+            Language::Zh | Language::ZhHant => self.localized(format!("登录{name}")),
+        }
+    }
+
+    pub fn auth_login_desc(self, source: &SourceId) -> String {
+        if source.as_str() == "netease" {
+            return self.netease_login_desc().to_string();
+        }
+        let name = self.source_name(source);
+        match self.lang {
+            Language::En => format!(
+                "Scan the QR code with the {name} mobile app and confirm to sign in."
+            ),
+            Language::Zh | Language::ZhHant => {
+                self.localized(format!("使用{name}手机 App 扫描二维码并确认登录。"))
+            }
+        }
+    }
+
+    pub fn auth_qr_close(self, source: &SourceId) -> String {
+        if source.as_str() == "netease" {
+            return self.netease_qr_close().to_string();
+        }
+        let name = self.source_name(source);
+        match self.lang {
+            Language::En => format!("Close {name} sign-in"),
+            Language::Zh | Language::ZhHant => self.localized(format!("关闭{name}登录")),
+        }
+    }
+
+    pub fn auth_qr_refresh(self, source: &SourceId) -> String {
+        if source.as_str() == "netease" {
+            return self.netease_qr_refresh().to_string();
+        }
+        match self.lang {
+            Language::En => "New QR code".to_string(),
+            Language::Zh | Language::ZhHant => self.localized("刷新二维码".to_string()),
+        }
+    }
+
+    pub fn auth_qr_retry(self, source: &SourceId) -> String {
+        if source.as_str() == "netease" {
+            return self.netease_qr_retry().to_string();
+        }
+        match self.lang {
+            Language::En => "Try again".to_string(),
+            Language::Zh | Language::ZhHant => self.localized("重试".to_string()),
+        }
+    }
+
+    pub fn auth_qr_cancel(self, source: &SourceId) -> String {
+        if source.as_str() == "netease" {
+            return self.netease_qr_cancel().to_string();
+        }
+        match self.lang {
+            Language::En => "Cancel".to_string(),
+            Language::Zh | Language::ZhHant => self.localized("取消".to_string()),
+        }
+    }
+
     pub fn qr_status_label(self, status: &QrStatus) -> String {
         match status {
             QrStatus::Starting => self.netease_qr_starting().to_string(),
@@ -848,6 +960,7 @@ impl Texts {
             }
         }
     }
+    #[cfg(test)]
     pub fn lyrics_found(self, count: usize) -> String {
         match self.lang {
             Language::En => format!(
@@ -859,6 +972,22 @@ impl Texts {
             }
         }
     }
+    pub fn lyrics_found_source(self, source: &SourceId, count: usize) -> String {
+        if source.as_str() == "netease" {
+            return self.lyrics_found_netease(count);
+        }
+        let name = self.source_name(source);
+        match self.lang {
+            Language::En => format!(
+                "Found {count} lyric result{} from {name} — preview or download one.",
+                if count == 1 { "" } else { "s" }
+            ),
+            Language::Zh | Language::ZhHant => {
+                self.localized(format!("从{name}找到 {count} 个歌词结果，可预览或下载。"))
+            }
+        }
+    }
+
     pub fn lyrics_found_netease(self, count: usize) -> String {
         match self.lang {
             Language::En => format!(
@@ -1200,6 +1329,64 @@ impl Texts {
         }
     }
 
+    /// Status message after filling fields from any metadata source.
+    pub fn filled_source(
+        self,
+        source: &SourceId,
+        title: &str,
+        artist: &str,
+        album: &str,
+        score: u32,
+        cover: CoverOutcome<'_>,
+    ) -> String {
+        match source.as_str() {
+            "musicbrainz" => self.filled(title, artist, album, score, cover),
+            "netease" => self.filled_netease(title, artist, album, cover),
+            _ => {
+                let name = self.source_name(source);
+                let cover_note = match self.lang {
+                    Language::En => match cover {
+                        CoverOutcome::Added => "Cover art added. ".to_string(),
+                        CoverOutcome::DecodeFailed => {
+                            "Cover art could not be decoded; existing cover kept. ".to_string()
+                        }
+                        CoverOutcome::Error(err) => format!("Cover not updated: {err} "),
+                        CoverOutcome::NoneFound => "No cover art found. ".to_string(),
+                    },
+                    Language::Zh | Language::ZhHant => {
+                        let note = match cover {
+                            CoverOutcome::Added => "已添加封面。".to_string(),
+                            CoverOutcome::DecodeFailed => "封面无法解码，已保留原封面。".to_string(),
+                            CoverOutcome::Error(err) => format!("封面未更新：{err} "),
+                            CoverOutcome::NoneFound => "没有找到封面。".to_string(),
+                        };
+                        self.localized(note)
+                    }
+                };
+                match self.lang {
+                    Language::En => {
+                        let mut message = format!("Filled from {name}: “{title}” by {artist}");
+                        if !album.is_empty() {
+                            message.push_str(&format!(" — album “{album}”"));
+                        }
+                        message.push_str(&format!(". {cover_note}"));
+                        message.push_str("Review the fields, then press Save changes.");
+                        message
+                    }
+                    Language::Zh | Language::ZhHant => {
+                        let mut message = format!("已从{name}填充：“{title}” - {artist}");
+                        if !album.is_empty() {
+                            message.push_str(&format!("，专辑《{album}》"));
+                        }
+                        message.push_str(&format!("。{cover_note}"));
+                        message.push_str("请检查字段后点击“保存更改”。");
+                        self.localized(message)
+                    }
+                }
+            }
+        }
+    }
+
     /// Localized error text for a NetEase request failure.
     #[cfg(test)]
     pub fn netease_error(self, err: &NeteaseError) -> String {
@@ -1399,6 +1586,37 @@ mod tests {
         assert_eq!(zh.qr_status_label(&QrStatus::Waiting), "等待扫码…");
         assert_eq!(Language::ZhHant.texts().qr_status_label(&QrStatus::Expired), "二維碼已過期。");
         assert_eq!(en.source_name(&SourceId::new("custom")), "custom");
+        let mb = SourceId::new("musicbrainz");
+        let network = SourceError::with_detail(mb.clone(), SourceErrorKind::Network, "x");
+        assert_eq!(
+            en.source_error(&network),
+            "Network error contacting MusicBrainz: x"
+        );
+        assert!(!en.source_error(&network).contains("MusicBrainz: Network error"));
+        assert!(zh.source_error(&network).contains("连接MusicBrainz失败：x"));
+        assert!(!zh.source_error(&network).contains("Network error"));
+        let no_match = SourceError::new(mb, SourceErrorKind::NoMatch);
+        assert_eq!(en.source_error(&no_match), "No match found on MusicBrainz.");
+        let custom = SourceId::new("custom");
+        let filled_custom = en.filled_source(
+            &custom,
+            "Song",
+            "Artist",
+            "Album",
+            100,
+            CoverOutcome::NoneFound,
+        );
+        assert!(filled_custom.contains("Filled from custom"), "{filled_custom}");
+        assert!(!filled_custom.contains("NetEase"), "{filled_custom}");
+        let filled_zh = zh.filled_source(
+            &custom,
+            "Song",
+            "Artist",
+            "Album",
+            100,
+            CoverOutcome::Added,
+        );
+        assert!(filled_zh.contains("已从custom填充"), "{filled_zh}");
         assert_eq!(en.auth_status_label(&SourceId::new("lrclib"), &AuthStatus::NotRequired), "");
         assert_eq!(en.language_system(), "Follow system");
         assert_eq!(zh.language_system(), "跟随系统");
