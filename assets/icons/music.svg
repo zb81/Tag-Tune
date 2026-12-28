@@ -1,0 +1,17 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <ellipse cx="6.2" cy="17.2" rx="3.2" ry="2.4" transform="rotate(-22 6.2 17.2)" />
+  <ellipse cx="16.8" cy="15.2" rx="3.2" ry="2.4" transform="rotate(-22 16.8 15.2)" />
+  <path d="M9 16.4V4.8" />
+  <path d="M19.6 14.4V2.8" />
+  <path d="M9 4.8 19.6 2.8v4L9 8.8Z" />
+</svg>

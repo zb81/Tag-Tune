@@ -42,6 +42,8 @@ pub const ANONYMOUS_LOGIN_PATH: &str = "/openapi/music/basic/oauth2/login/anonym
 pub const QR_CREATE_PATH: &str = "/openapi/music/basic/user/oauth2/qrcodekey/get/v2";
 pub const QR_POLL_PATH: &str = "/openapi/music/basic/oauth2/device/login/qrcode/get";
 
+pub const LYRIC_PATH: &str = "/openapi/music/basic/song/lyric/get/v2";
+
 /// Headers expected by the Open Platform (matching the official CLI).
 pub const USER_AGENT: &str = "ncm-0.1.7";
 const REFERER: &str = "https://music.163.com/";
@@ -100,6 +102,9 @@ pub struct NeteaseCandidate {
     pub outcome: LookupOutcome,
     cover_url: Option<String>,
     detail_song_id: Option<String>,
+    /// Song ID accepted by the open-platform lyric endpoint (present whenever the search
+    /// response carries a usable ID, even if a cover URL is already available).
+    song_id: Option<String>,
 }
 
 impl NeteaseCandidate {
@@ -107,6 +112,10 @@ impl NeteaseCandidate {
     /// Chinese conversion before showing or resolving the candidate.
     pub fn outcome_mut(&mut self) -> &mut LookupOutcome {
         &mut self.outcome
+    }
+
+    pub fn song_id(&self) -> Option<&str> {
+        self.song_id.as_deref()
     }
 }
 
@@ -127,6 +136,7 @@ pub(crate) fn test_candidate(outcome: LookupOutcome) -> NeteaseCandidate {
         outcome,
         cover_url: None,
         detail_song_id: None,
+        song_id: None,
     }
 }
 
@@ -876,6 +886,209 @@ fn search_candidates_with(
     })
 }
 
+/// One NetEase Cloud Music song with cleaned LRC lyrics from the open-platform lyric endpoint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NeteaseLyric {
+    pub song_id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_secs: Option<f64>,
+    /// Standard LRC text with NetEase's leading/trailing JSON metadata lines removed.
+    pub lyrics: String,
+}
+
+fn line_is_json_metadata(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"')) {
+        return false;
+    }
+    matches!(
+        serde_json::from_str::<Value>(trimmed),
+        Ok(Value::Object(_)) | Ok(Value::Array(_)) | Ok(Value::String(_))
+    )
+}
+
+/// Removes NetEase's extra-information JSON payloads from the start/end of an LRC string.
+///
+/// Some NetEase responses wrap the LRC with one or more JSON objects/arrays such as
+/// `{"t":0,"c":[{"tx":"作词: ..."}]}` at the beginning and `{"t":...,"c":[...]}` at the end.
+/// Only complete JSON metadata lines at the boundaries are removed; ordinary LRC lines
+/// (including `[ti:...]` tags and `[mm:ss.xx]` lines) and internal lines are preserved.
+pub fn sanitize_netease_lrc(raw: &str) -> String {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut lines: Vec<&str> = raw.lines().collect();
+    let mut start = 0;
+    while start < lines.len()
+        && (lines[start].trim().is_empty() || line_is_json_metadata(lines[start]))
+    {
+        start += 1;
+    }
+    let mut end = lines.len();
+    while end > start
+        && (lines[end - 1].trim().is_empty() || line_is_json_metadata(lines[end - 1]))
+    {
+        end -= 1;
+    }
+    lines.drain(..start);
+    lines.truncate(end - start);
+    lines.join("\n")
+}
+
+fn placeholder_lyric(text: &str) -> bool {
+    for line in text.lines() {
+        let mut rest = line.trim();
+        // Strip leading LRC time tags like `[00:00.00]` / `[00:00]`.
+        while let Some(stripped) = rest.strip_prefix('[')
+            && let Some(close) = stripped.find(']')
+        {
+            let inside = &stripped[..close];
+            if inside
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_digit() || ch == ':')
+            {
+                rest = stripped[close + 1..].trim_start();
+            } else {
+                break;
+            }
+        }
+        if rest.is_empty() {
+            continue;
+        }
+        let compact = rest.trim_end_matches(['。', '~', '.']).trim();
+        if !matches!(compact, "暂无歌词" | "純音樂，請欣賞" | "纯音乐，请欣赏") {
+            return false;
+        }
+    }
+    true
+}
+
+fn lyric_text_from_value(value: &Value) -> Option<String> {
+    let payload = value
+        .get("data")
+        .filter(|data| data.is_object())
+        .unwrap_or(value);
+    if payload.get("noLyric").and_then(Value::as_bool) == Some(true)
+        || payload.get("nolyric").and_then(Value::as_bool) == Some(true)
+        || payload.get("uncollected").and_then(Value::as_bool) == Some(true)
+        || payload.get("pureMusic").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let raw = payload
+        .get("lyric")
+        .and_then(Value::as_str)
+        .or_else(|| payload.pointer("/lrc/lyric").and_then(Value::as_str))
+        .or_else(|| payload.get("txtLyric").and_then(Value::as_str))
+        .or_else(|| payload.get("transLyric").and_then(Value::as_str))?;
+    let cleaned = sanitize_netease_lrc(raw);
+    if cleaned.trim().is_empty() || placeholder_lyric(&cleaned) {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_lyrics_with(
+    agent: &ureq::Agent,
+    base: &str,
+    app_id: &str,
+    private_key: &str,
+    device_id: &str,
+    access_token: &str,
+    keyword: &str,
+    limit: usize,
+    timestamp_ms: u64,
+) -> Result<Vec<NeteaseLyric>, NeteaseError> {
+    let keyword = keyword.trim();
+    if keyword.is_empty() {
+        return Err(NeteaseError::InvalidConfig(
+            "Enter the song title before searching lyrics.".into(),
+        ));
+    }
+    if access_token.trim().is_empty() {
+        return Err(NeteaseError::LoginRequired);
+    }
+    let limit = limit.max(1);
+    let page = search_candidates_with(
+        agent,
+        base,
+        app_id,
+        private_key,
+        device_id,
+        access_token,
+        keyword,
+        0,
+        limit as u32,
+        timestamp_ms,
+    )?;
+    let mut results = Vec::new();
+    for (index, candidate) in page.candidates.into_iter().take(limit).enumerate() {
+        let Some(song_id) = candidate.song_id().map(str::to_string) else {
+            continue;
+        };
+        let request = SignedRequest {
+            app_id,
+            private_key,
+            device_id,
+            access_token: Some(access_token),
+            timestamp_ms: timestamp_ms.saturating_add(1 + index as u64),
+        };
+        let value = match get_signed(
+            agent,
+            base,
+            LYRIC_PATH,
+            &request,
+            json!({ "songId": song_id }),
+        ) {
+            Ok(value) => value,
+            Err(NeteaseError::LoginRequired) => return Err(NeteaseError::LoginRequired),
+            Err(_) => continue,
+        };
+        let Some(lyrics) = lyric_text_from_value(&value) else {
+            continue;
+        };
+        results.push(NeteaseLyric {
+            song_id,
+            title: candidate.outcome.title,
+            artist: candidate.outcome.artist,
+            album: candidate.outcome.album,
+            duration_secs: None,
+            lyrics,
+        });
+    }
+    Ok(results)
+}
+
+/// Searches NetEase Cloud Music through the signed open-platform API and fetches LRC lyrics for
+/// the top matches. Requires configured AppID/PrivateKey and a QR-login user access token; the
+/// returned LRC has NetEase's boundary JSON metadata lines stripped.
+///
+/// This function blocks (network I/O); call it from a background worker.
+#[allow(clippy::too_many_arguments)]
+pub fn search_lyrics(
+    app_id: &str,
+    private_key: &str,
+    device_id: &str,
+    access_token: &str,
+    keyword: &str,
+    limit: usize,
+) -> Result<Vec<NeteaseLyric>, NeteaseError> {
+    search_lyrics_with(
+        &http_agent(),
+        API_BASE,
+        app_id,
+        private_key,
+        device_id,
+        access_token,
+        keyword,
+        limit,
+        now_ms(),
+    )
+}
+
 /// Extracts the total result count from a NetEase search payload. The live endpoint returns
 /// `data.recordCount`; `total` / `songCount` are accepted as fallbacks.
 fn search_total(data: &Value) -> Option<usize> {
@@ -1460,10 +1673,12 @@ fn parse_song(song: &serde_json::Map<String, Value>) -> Option<NeteaseCandidate>
         .unwrap_or_default();
 
     let cover_url = search_cover_url(song, album);
-    let detail_song_id = if cover_url.is_none() { detail_song_id(song) } else { None };
+    let song_id = detail_song_id(song);
+    let detail_song_id = if cover_url.is_none() { song_id.clone() } else { None };
 
     Some(NeteaseCandidate {
         detail_song_id,
+        song_id,
         outcome: LookupOutcome {
             title: title.to_string(),
             artist,
@@ -2317,6 +2532,181 @@ mod tests {
             stop_mock_server(&server);
             assert_eq!(result.unwrap_err(), expected);
         }
+    }
+
+    #[test]
+    fn strips_json_metadata_from_netease_lrc_boundaries() {
+        let raw = "\u{feff}{\"t\":0,\"c\":[{\"tx\":\"作词: 许嵩\"}]}\n\n[ti:乌鸦]\n[00:00.00]第一行\n[00:10.00]第二行\n{\"t\":20,\"c\":[{\"tx\":\"制作人: 许嵩\"}]}\n\"extra\"\n";
+        assert_eq!(
+            sanitize_netease_lrc(raw),
+            "[ti:乌鸦]\n[00:00.00]第一行\n[00:10.00]第二行"
+        );
+        // Arrays at both ends are metadata too; regular LRC lines are untouched.
+        let arrays = "[\"start\"]\n[00:01.00]only line\n[{\"t\":2}]";
+        assert_eq!(sanitize_netease_lrc(arrays), "[00:01.00]only line");
+        // JSON-looking text in the middle is preserved; only boundaries are stripped.
+        let middle = "[00:00.00]a\n{\"t\":5}\n[00:05.00]b";
+        assert_eq!(sanitize_netease_lrc(middle), middle);
+        // A string containing only JSON metadata becomes empty.
+        assert_eq!(sanitize_netease_lrc("{\"t\":0}\n\n[]"), "");
+        // Plain LRC without metadata stays intact.
+        let plain = "[00:00.00]line";
+        assert_eq!(sanitize_netease_lrc(plain), plain);
+    }
+
+    #[test]
+    fn netease_lyric_values_skip_placeholders_and_strip_metadata() {
+        assert_eq!(
+            lyric_text_from_value(&json!({
+                "code": 200,
+                "lrc": {"lyric": "{\"t\":0}\n[00:00.00]hello\n{\"t\":1}"}
+            })),
+            Some("[00:00.00]hello".to_string())
+        );
+        assert_eq!(lyric_text_from_value(&json!({"lrc": {"lyric": ""}})), None);
+        assert_eq!(
+            lyric_text_from_value(&json!({"lrc": {"lyric": "[00:00.00]暂无歌词"}})),
+            None
+        );
+        assert_eq!(
+            lyric_text_from_value(&json!({"nolyric": true, "lrc": {"lyric": "[00:00.00]x"}})),
+            None
+        );
+        assert_eq!(
+            lyric_text_from_value(&json!({"uncollected": true, "lrc": {"lyric": "[00:00.00]x"}})),
+            None
+        );
+        assert_eq!(
+            lyric_text_from_value(&json!({"pureMusic": true, "lrc": {"lyric": "[00:00.00]x"}})),
+            None
+        );
+    }
+
+    #[test]
+    fn open_platform_lyrics_use_signed_search_and_clean_netease_lrc() {
+        let lyric_body = json!({
+            "code": 200,
+            "data": {
+                "id": 0,
+                "lyric": "{\"t\":0,\"c\":[{\"tx\":\"作词: 许嵩\"}]}\n[00:00.00]第一行\n[00:10.00]第二行\n{\"t\":20,\"c\":[{\"tx\":\"制作人: 许嵩\"}]}",
+                "noLyric": false,
+                "transLyric": null,
+                "txtLyric": ""
+            }
+        })
+        .to_string();
+        let (base, server) = start_mock_server(move |request| match request.path() {
+            SEARCH_PATH => MockResponse::json(
+                r#"{"code":200,"message":"","data":{"songs":[{"originalId":1,"songId":"SONG-HEX-1","name":"乌鸦","visible":true,"artists":[{"name":"许嵩"}],"album":{"name":"呼吸之野"},"trackNumber":1,"trackCount":10}]}}"#,
+            ),
+            LYRIC_PATH => MockResponse::json(lyric_body.clone()),
+            _ => MockResponse {
+                status: "404 Not Found",
+                content_type: "text/plain",
+                body: b"not found".to_vec(),
+            },
+        });
+        let results = search_lyrics_with(
+            &test_agent(),
+            &base,
+            "app-test",
+            TEST_PRIVATE_KEY,
+            "ncmcli_0123456789abcdef01234567",
+            "user-token",
+            " 乌鸦 许嵩 ",
+            5,
+            1_700_000_000_123,
+        )
+        .unwrap();
+        stop_mock_server(&server);
+
+        assert_eq!(results.len(), 1);
+        let hit = &results[0];
+        assert_eq!(hit.song_id, "SONG-HEX-1");
+        assert_eq!(hit.title, "乌鸦");
+        assert_eq!(hit.artist, "许嵩");
+        assert_eq!(hit.album, "呼吸之野");
+        assert_eq!(hit.duration_secs, None);
+        assert_eq!(hit.lyrics, "[00:00.00]第一行\n[00:10.00]第二行");
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path(), SEARCH_PATH);
+        assert_eq!(requests[1].path(), LYRIC_PATH);
+        // Both calls are signed with the user token.
+        let search_query = assert_signed_query(&requests[0]);
+        let search_biz: Value =
+            serde_json::from_str(search_query.get("bizContent").expect("bizContent")).unwrap();
+        assert_eq!(search_biz["keyword"], "乌鸦 许嵩");
+        assert_eq!(search_biz["limit"], 5);
+        assert_eq!(search_biz["offset"], 0);
+        assert_common_headers(&requests[0]);
+
+        let lyric_query = requests[1].query();
+        assert_eq!(lyric_query.get("appId").map(String::as_str), Some("app-test"));
+        assert_eq!(lyric_query.get("accessToken").map(String::as_str), Some("user-token"));
+        assert_eq!(lyric_query.get("timestamp").map(String::as_str), Some("1700000000124"));
+        assert!(verify_signature(&lyric_query), "lyric signature should verify: {lyric_query:?}");
+        let lyric_biz: Value =
+            serde_json::from_str(lyric_query.get("bizContent").expect("bizContent")).unwrap();
+        assert_eq!(lyric_biz, json!({ "songId": "SONG-HEX-1" }));
+        assert_common_headers(&requests[1]);
+    }
+
+    #[test]
+    fn open_platform_lyrics_require_token_and_skip_songs_without_lyrics() {
+        let (base, server) = start_mock_server(move |request| match request.path() {
+            SEARCH_PATH => MockResponse::json(
+                r#"{"code":200,"data":{"songs":[{"originalId":1,"songId":"SONG-1","name":"纯音乐","artists":[{"name":"A"}],"album":{"name":"A"}},{"originalId":2,"songId":"SONG-2","name":"无歌词","artists":[{"name":"B"}],"album":{"name":"B"}}]}}"#,
+            ),
+            LYRIC_PATH => {
+                let query = request.query();
+                let biz: Value =
+                    serde_json::from_str(query.get("bizContent").map(String::as_str).unwrap_or(""))
+                        .unwrap_or(Value::Null);
+                match biz.get("songId").and_then(Value::as_str) {
+                    Some("SONG-1") => MockResponse::json(
+                        r#"{"code":200,"data":{"noLyric":true,"lyric":""}}"#,
+                    ),
+                    _ => MockResponse::json(
+                        r#"{"code":200,"data":{"noLyric":false,"lyric":"[00:00.00]暂无歌词"}}"#,
+                    ),
+                }
+            }
+            _ => MockResponse {
+                status: "404 Not Found",
+                content_type: "text/plain",
+                body: b"not found".to_vec(),
+            },
+        });
+        let agent = test_agent();
+        let err = search_lyrics_with(
+            &agent,
+            &base,
+            "app-test",
+            TEST_PRIVATE_KEY,
+            "ncmcli_0123456789abcdef01234567",
+            "",
+            "歌",
+            5,
+            1_700_000_000_123,
+        )
+        .unwrap_err();
+        assert_eq!(err, NeteaseError::LoginRequired);
+        let results = search_lyrics_with(
+            &agent,
+            &base,
+            "app-test",
+            TEST_PRIVATE_KEY,
+            "ncmcli_0123456789abcdef01234567",
+            "user-token",
+            "歌",
+            5,
+            1_700_000_000_123,
+        )
+        .unwrap();
+        stop_mock_server(&server);
+        assert!(results.is_empty());
     }
 
     #[test]

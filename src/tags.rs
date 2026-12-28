@@ -9,7 +9,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lofty::config::WriteOptions;
+use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{FileType, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::*;
@@ -21,6 +21,13 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "opus", "m4a", "mp4", "wav", "aiff", "aif", "ape", "mpc", "wv",
     "spx", "aac", "dsf",
 ];
+
+/// Whether `path` has one of the audio extensions the editor opens.
+pub fn is_audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| AUDIO_EXTENSIONS.iter().any(|allowed| allowed.eq_ignore_ascii_case(ext)))
+}
 
 /// A user-facing metadata error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -312,6 +319,41 @@ fn probe(path: &Path) -> Result<lofty::file::TaggedFile, TagError> {
     probe
         .read()
         .map_err(|e| TagError::new(format!("{} is not a supported audio file: {e}", path.display())))
+}
+
+/// Lightweight tag information read for one song list row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackSummary {
+    pub title: String,
+    pub artist: String,
+    /// Whether the file embeds at least one cover picture.
+    pub has_cover: bool,
+}
+
+/// Reads only the Title, Artist and embedded-cover flag of `path` for the song list.
+///
+/// Audio properties are skipped. The cover flag comes from the file's own embedded pictures;
+/// picture bytes are parsed but not kept. Files without a readable tag yield empty strings;
+/// files that cannot be parsed at all return an error.
+pub fn read_summary(path: impl AsRef<Path>) -> Result<TrackSummary, TagError> {
+    let path = path.as_ref();
+    let options = ParseOptions::new().read_properties(false);
+    let tagged = Probe::open(path)
+        .map_err(|e| TagError::new(format!("Could not open {}: {e}", path.display())))?
+        .options(options)
+        .guess_file_type()
+        .map_err(|e| TagError::new(format!("Could not read {}: {e}", path.display())))?
+        .read()
+        .map_err(|e| TagError::new(format!("{} is not a supported audio file: {e}", path.display())))?;
+    let Some(tag) = tagged.primary_tag() else {
+        return Ok(TrackSummary::default());
+    };
+    let fields = TagFields::from_tag(tag);
+    Ok(TrackSummary {
+        title: fields.title,
+        artist: fields.artist,
+        has_cover: !tag.pictures().is_empty(),
+    })
 }
 
 /// Reads the primary tag, cover art and audio properties of `path`.

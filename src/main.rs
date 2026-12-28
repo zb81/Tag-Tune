@@ -6,9 +6,12 @@
 mod app;
 mod chinese;
 mod i18n;
+mod library;
+mod lrclib;
 mod musicbrainz;
 mod netease;
 mod settings;
+mod sources;
 mod tags;
 
 use gpui_kit::component::TitleBar;
@@ -30,7 +33,7 @@ fn main() {
         // in `TagTuneApp` handle dragging, double-click maximize and the window controls.
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1040.), px(780.)), cx)),
-            window_min_size: Some(size(px(900.), px(700.))),
+            window_min_size: Some(size(px(1000.), px(700.))),
             app_id: Some("tag-tune".into()),
             ..TitleBar::window_options()
         };

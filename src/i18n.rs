@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
+use crate::lrclib::LrclibError;
 use crate::netease::NeteaseError;
 use crate::settings::{ColorTheme, Language, LanguagePreference, LookupSource};
 
@@ -85,16 +86,90 @@ impl Texts {
     pub fn open_audio(self) -> &'static str {
         self.pick("Open audio file", "打开音频文件")
     }
+    pub fn open_folder(self) -> &'static str {
+        self.pick("Open folder", "打开文件夹")
+    }
+    pub fn open_folder_tooltip(self) -> &'static str {
+        self.pick("Choose a folder and list its songs", "选择文件夹并列出其中的歌曲")
+    }
 
     // ---- Empty state ----
     pub fn empty_title(self) -> &'static str {
-        self.pick("Drop an audio file to edit its tags", "拖入音频文件以编辑标签")
+        self.pick(
+            "Drop an audio file or folder to edit tags",
+            "拖入音频文件或文件夹以编辑标签",
+        )
     }
     pub fn empty_hint(self) -> &'static str {
         self.pick(
-            "or drag and drop a file anywhere in this window",
-            "或将文件拖放到窗口任意位置",
+            "or drag and drop files and folders anywhere in this window",
+            "或将音频文件或文件夹拖放到窗口任意位置",
         )
+    }
+
+    // ---- Song list (left sidebar) ----
+    pub fn playlist_title(self) -> &'static str {
+        self.pick("Songs", "歌曲列表")
+    }
+    pub fn playlist_count(self, count: usize) -> String {
+        match self.lang {
+            Language::En => {
+                if count == 1 {
+                    "1 song".to_string()
+                } else {
+                    format!("{count} songs")
+                }
+            }
+            Language::Zh | Language::ZhHant => self.localized(format!("{count} 首歌曲")),
+        }
+    }
+    pub fn folder_scanning(self) -> &'static str {
+        self.pick("Scanning folder…", "正在扫描文件夹…")
+    }
+    pub fn playlist_search_placeholder(self) -> &'static str {
+        self.pick("Search title, artist or file…", "搜索歌曲名、歌手或文件名…")
+    }
+    pub fn playlist_search_label(self) -> &'static str {
+        self.pick("Search songs", "搜索歌曲")
+    }
+    pub fn playlist_clear_search(self) -> &'static str {
+        self.pick("Clear search", "清除搜索")
+    }
+    pub fn filter_no_cover(self) -> &'static str {
+        self.pick("No cover", "无封面")
+    }
+    pub fn filter_no_cover_tooltip(self) -> &'static str {
+        self.pick(
+            "Show songs without embedded cover art",
+            "只显示没有内嵌封面的歌曲",
+        )
+    }
+    pub fn filter_no_lyrics(self) -> &'static str {
+        self.pick("No lyrics", "无歌词")
+    }
+    pub fn filter_no_lyrics_tooltip(self) -> &'static str {
+        self.pick(
+            "Show songs without a lyric file of the same name next to the audio file (.lrc or .txt)",
+            "只显示没有同名歌词文件的歌曲（歌词文件与音频同级，扩展名为 .lrc 或 .txt）",
+        )
+    }
+    pub fn playlist_empty(self) -> &'static str {
+        self.pick("No songs loaded", "尚未加载歌曲")
+    }
+    pub fn playlist_no_results(self) -> &'static str {
+        self.pick(
+            "No songs match the current search or filters.",
+            "没有符合搜索或筛选条件的歌曲。",
+        )
+    }
+    /// Count shown in the song list header while a search query or filter is active.
+    pub fn playlist_filtered_count(self, shown: usize, total: usize) -> String {
+        match self.lang {
+            Language::En => format!("{shown} of {total} songs"),
+            Language::Zh | Language::ZhHant => {
+                self.localized(format!("显示 {shown} / {total} 首歌曲"))
+            }
+        }
     }
 
     // ---- Editor headings / status chips ----
@@ -144,6 +219,9 @@ impl Texts {
     }
     pub fn source_netease(self) -> &'static str {
         self.pick("NetEase", "网易云")
+    }
+    pub fn source_lrclib(self) -> &'static str {
+        "LRCLIB"
     }
     pub fn netease_signed_in_short(self) -> &'static str {
         self.pick("NetEase signed in", "网易云已登录")
@@ -256,7 +334,10 @@ impl Texts {
 
     // ---- Footer defaults ----
     pub fn footer_default_open(self) -> &'static str {
-        self.pick("Open or drop an audio file to begin.", "打开或拖入音频文件开始编辑。")
+        self.pick(
+            "Open or drop an audio file or folder to begin.",
+            "打开或拖入音频文件或文件夹开始编辑。",
+        )
     }
     pub fn footer_default_editor(self) -> &'static str {
         self.pick("Edit the fields, then press Save changes.", "编辑字段后点击“保存更改”。")
@@ -275,12 +356,6 @@ impl Texts {
     pub fn settings_size(self) -> &'static str {
         self.pick("Interface size", "界面尺寸")
     }
-    pub fn settings_size_desc(self) -> &'static str {
-        self.pick(
-            "Adjusts text, spacing and control sizes.",
-            "调整文字、间距与控件大小。",
-        )
-    }
     pub fn size_small(self) -> &'static str {
         self.pick("Small", "小")
     }
@@ -292,12 +367,6 @@ impl Texts {
     }
     pub fn settings_language(self) -> &'static str {
         self.pick("Language", "语言")
-    }
-    pub fn settings_language_desc(self) -> &'static str {
-        self.pick(
-            "Language of labels, buttons and messages, and the script used to convert Chinese metadata from lookups with OpenCC. Follow system uses Simplified Chinese on zh-CN/SG systems, Traditional Chinese on zh-TW/HK/MO systems and English otherwise.",
-            "界面标签、按钮和提示信息的语言，同时决定用 OpenCC 将查询到的中文元数据转换为简体或繁体（English 不转换）。“跟随系统”在 zh-CN/SG 系统上使用简体中文，在 zh-TW/HK/MO 系统上使用繁体中文，其他系统使用英文。",
-        )
     }
     pub fn language_system(self) -> &'static str {
         self.pick("Follow system", "跟随系统")
@@ -320,20 +389,8 @@ impl Texts {
     pub fn settings_appearance(self) -> &'static str {
         self.pick("Appearance", "外观")
     }
-    pub fn settings_appearance_desc(self) -> &'static str {
-        self.pick(
-            "Switch between light and dark mode, or follow the system setting.",
-            "在浅色与深色模式之间切换，或跟随系统设置。",
-        )
-    }
     pub fn settings_theme(self) -> &'static str {
         self.pick("Color theme", "配色主题")
-    }
-    pub fn settings_theme_desc(self) -> &'static str {
-        self.pick(
-            "Choose a color theme. Each theme follows the appearance setting above.",
-            "选择配色主题，各主题会随上方的外观设置自动切换浅色或深色版本。",
-        )
     }
     pub fn theme_name(self, theme: ColorTheme) -> &'static str {
         match theme {
@@ -360,12 +417,6 @@ impl Texts {
     }
     pub fn settings_netease(self) -> &'static str {
         self.pick("NetEase Cloud Music", "网易云音乐")
-    }
-    pub fn settings_netease_desc(self) -> &'static str {
-        self.pick(
-            "Scan to sign in before searching. AppID and PrivateKey come from TAG_TUNE_NETEASE_APP_ID / TAG_TUNE_NETEASE_PRIVATE_KEY, settings.json (app_id / private_key), or a local .env file; environment variables and settings.json take precedence.",
-            "搜索前请先扫码登录。AppID 与 PrivateKey 从环境变量 TAG_TUNE_NETEASE_APP_ID / TAG_TUNE_NETEASE_PRIVATE_KEY、settings.json（app_id / private_key）或本地 .env 文件读取；环境变量和 settings.json 优先。",
-        )
     }
     pub fn netease_account_signed_in(self) -> &'static str {
         self.pick("Signed in — ready to search", "已登录——可以搜索")
@@ -485,6 +536,186 @@ impl Texts {
             }
         }
     }
+    // ---- Lyrics lookup (NetEase Cloud Music / LRCLIB) ----
+    pub fn lyrics_netease_title(self) -> &'static str {
+        self.pick("Lyrics from NetEase Cloud Music", "从网易云音乐查询歌词")
+    }
+    pub fn lyrics_netease_hint(self) -> &'static str {
+        self.pick(
+            "Searches NetEase Cloud Music by song title and artist (requires QR sign-in); downloads are saved as <song name>.lrc next to the audio file.",
+            "使用歌曲名和歌手在网易云音乐搜索歌词（需先扫码登录）；下载后以 <歌曲文件名>.lrc 保存到音频文件所在目录。",
+        )
+    }
+    pub fn lyrics_lrclib_title(self) -> &'static str {
+        self.pick("Lyrics from LRCLIB", "从 LRCLIB 查询歌词")
+    }
+    pub fn lyrics_lrclib_hint(self) -> &'static str {
+        self.pick(
+            "Searches LRCLIB by song title and artist; downloads are saved as <song name>.lrc next to the audio file.",
+            "使用歌曲名和歌手在 LRCLIB 搜索歌词；下载后以 <歌曲文件名>.lrc 保存到音频文件所在目录。",
+        )
+    }
+    pub fn lyrics_search(self) -> &'static str {
+        self.pick("Search lyrics", "搜索歌词")
+    }
+    pub fn lyrics_searching(self) -> &'static str {
+        self.pick("Searching lyrics…", "正在搜索歌词…")
+    }
+    pub fn lyrics_popup_title(self) -> &'static str {
+        self.pick("Choose lyrics", "选择歌词")
+    }
+    pub fn lyrics_popup_hint(self) -> &'static str {
+        self.pick(
+            "Preview a candidate or click Download to save its lyrics as a same-named .lrc file next to the song.",
+            "可预览候选歌词；点击【下载】将其保存为与歌曲同名的 .lrc 文件并放到歌曲所在目录。",
+        )
+    }
+    pub fn lyrics_preview(self) -> &'static str {
+        self.pick("Preview", "预览")
+    }
+    pub fn lyrics_hide_preview(self) -> &'static str {
+        self.pick("Hide preview", "收起预览")
+    }
+    pub fn lyrics_download(self) -> &'static str {
+        self.pick("Download", "下载")
+    }
+    pub fn lyrics_close(self) -> &'static str {
+        self.pick("Close lyrics", "关闭歌词")
+    }
+    pub fn lyrics_cancel(self) -> &'static str {
+        self.pick("Cancel", "取消")
+    }
+    pub fn lyrics_synced_badge(self) -> &'static str {
+        self.pick("Synced", "逐行")
+    }
+    pub fn lyrics_plain_badge(self) -> &'static str {
+        self.pick("Plain", "纯文本")
+    }
+    pub fn lyrics_instrumental_badge(self) -> &'static str {
+        self.pick("Instrumental", "纯音乐")
+    }
+    pub fn lyrics_no_lyrics_badge(self) -> &'static str {
+        self.pick("No lyrics", "无歌词")
+    }
+    pub fn lyrics_preview_label(self) -> &'static str {
+        self.pick("Lyrics preview", "歌词预览")
+    }
+    pub fn lyrics_match_album(self) -> &'static str {
+        self.pick("Album match", "专辑匹配")
+    }
+    pub fn lyrics_match_duration(self) -> &'static str {
+        self.pick("Duration match", "时长匹配")
+    }
+    pub fn lyrics_needs_file(self) -> &'static str {
+        self.pick(
+            "Open an audio file before searching lyrics.",
+            "请先打开音频文件，再搜索歌词。",
+        )
+    }
+    pub fn lyrics_missing_title(self) -> &'static str {
+        self.pick(
+            "Enter a song title before searching lyrics.",
+            "请先填写歌曲名，再搜索歌词。",
+        )
+    }
+    pub fn lyrics_searching_for(self, title: &str, artist: &str) -> String {
+        let artist = artist.trim();
+        match self.lang {
+            Language::En => {
+                if artist.is_empty() {
+                    format!("Searching lyrics for “{title}”…")
+                } else {
+                    format!("Searching lyrics for “{title}” by {artist}…")
+                }
+            }
+            Language::Zh | Language::ZhHant => {
+                if artist.is_empty() {
+                    self.localized(format!("正在搜索“{title}”的歌词…"))
+                } else {
+                    self.localized(format!("正在搜索“{title}” - {artist} 的歌词…"))
+                }
+            }
+        }
+    }
+    pub fn lyrics_found(self, count: usize) -> String {
+        match self.lang {
+            Language::En => format!(
+                "Found {count} lyric result{} — preview or download one.",
+                if count == 1 { "" } else { "s" }
+            ),
+            Language::Zh | Language::ZhHant => {
+                self.localized(format!("找到 {count} 个歌词结果，可预览或下载。"))
+            }
+        }
+    }
+    pub fn lyrics_found_netease(self, count: usize) -> String {
+        match self.lang {
+            Language::En => format!(
+                "Found {count} lyric result{} on NetEase Cloud Music — preview or download one.",
+                if count == 1 { "" } else { "s" }
+            ),
+            Language::Zh | Language::ZhHant => self.localized(format!(
+                "已从网易云音乐找到 {count} 个歌词结果，可预览或下载。"
+            )),
+        }
+    }
+    pub fn lyrics_source_lrclib(self) -> &'static str {
+        "LRCLIB"
+    }
+    pub fn lyrics_source_netease(self) -> &'static str {
+        self.pick("NetEase Cloud Music", "网易云音乐")
+    }
+    pub fn lyrics_no_matches(self) -> &'static str {
+        self.pick(
+            "No lyrics were found from the selected source. Check the title and artist and try again.",
+            "所选歌词来源没有找到歌词，请检查歌曲名和歌手后重试。",
+        )
+    }
+    pub fn lyrics_no_text(self) -> &'static str {
+        self.pick(
+            "The selected result has no lyrics to download.",
+            "所选结果没有可下载的歌词。",
+        )
+    }
+    pub fn lyrics_downloaded(self, path: &str) -> String {
+        match self.lang {
+            Language::En => format!("Saved lyrics to {path}"),
+            Language::Zh | Language::ZhHant => self.localized(format!("歌词已保存到 {path}")),
+        }
+    }
+    pub fn lyrics_save_failed(self, err: &str) -> String {
+        match self.lang {
+            Language::En => format!("Could not save lyrics: {err}"),
+            Language::Zh | Language::ZhHant => self.localized(format!("保存歌词失败：{err}")),
+        }
+    }
+    pub fn lyrics_cancelled(self) -> &'static str {
+        self.pick("Lyrics selection cancelled.", "已取消选择歌词。")
+    }
+    /// Localized error text for an LRCLIB request failure.
+    pub fn lrclib_error(self, err: &LrclibError) -> String {
+        match err {
+            LrclibError::EmptyQuery => self.lyrics_missing_title().to_string(),
+            LrclibError::Http(code) => match self.lang {
+                Language::En => format!("LRCLIB request failed (HTTP {code})."),
+                Language::Zh | Language::ZhHant => {
+                    self.localized(format!("LRCLIB 请求失败（HTTP {code}）。"))
+                }
+            },
+            LrclibError::Network(detail) => match self.lang {
+                Language::En => format!("Network error contacting LRCLIB: {detail}"),
+                Language::Zh | Language::ZhHant => {
+                    self.localized(format!("连接 LRCLIB 失败：{detail}"))
+                }
+            },
+            LrclibError::InvalidResponse(detail) => match self.lang {
+                Language::En => format!("Unexpected LRCLIB response: {detail}"),
+                Language::Zh | Language::ZhHant => {
+                    self.localized(format!("LRCLIB 返回了无法解析的数据：{detail}"))
+                }
+            },
+        }
+    }
     pub fn netease_login_success(self) -> &'static str {
         self.pick(
             "Signed in to NetEase Cloud Music. You can search now.",
@@ -524,6 +755,42 @@ impl Texts {
         match self.lang {
             Language::En => format!("Open dialog failed: {err}"),
             Language::Zh | Language::ZhHant => self.localized(format!("打开文件对话框失败：{err}")),
+        }
+    }
+    pub fn folder_dialog_failed(self, err: &str) -> String {
+        match self.lang {
+            Language::En => format!("Folder dialog failed: {err}"),
+            Language::Zh | Language::ZhHant => self.localized(format!("打开文件夹对话框失败：{err}")),
+        }
+    }
+    /// Status message after a folder was scanned and its songs were added to the list.
+    pub fn folder_loaded(self, folder: &str, count: usize) -> String {
+        match self.lang {
+            Language::En => {
+                if count == 1 {
+                    format!("Loaded 1 song from {folder}")
+                } else {
+                    format!("Loaded {count} songs from {folder}")
+                }
+            }
+            Language::Zh | Language::ZhHant => {
+                self.localized(format!("已从 {folder} 加载 {count} 首歌曲"))
+            }
+        }
+    }
+    /// Status message when a folder contains no supported audio files.
+    pub fn folder_empty(self, folder: &str) -> String {
+        match self.lang {
+            Language::En => format!("No supported audio files found in {folder}"),
+            Language::Zh | Language::ZhHant => {
+                self.localized(format!("在 {folder} 中没有找到受支持的音频文件"))
+            }
+        }
+    }
+    pub fn folder_not_found(self, folder: &str) -> String {
+        match self.lang {
+            Language::En => format!("Folder not found: {folder}"),
+            Language::Zh | Language::ZhHant => self.localized(format!("找不到文件夹：{folder}")),
         }
     }
     pub fn cover_dialog_failed(self, err: &str) -> String {
@@ -798,6 +1065,26 @@ mod tests {
         assert_eq!(en.language_traditional(), "繁體中文");
         assert_eq!(zh.loaded("a.flac"), "已加载 a.flac");
         assert_eq!(en.saved("a.flac"), "Saved metadata to a.flac");
+        assert_eq!(en.open_folder(), "Open folder");
+        assert_eq!(zh.open_folder(), "打开文件夹");
+        assert_eq!(en.playlist_title(), "Songs");
+        assert_eq!(zh.playlist_title(), "歌曲列表");
+        assert_eq!(en.playlist_count(1), "1 song");
+        assert_eq!(en.playlist_count(3), "3 songs");
+        assert_eq!(zh.playlist_count(3), "3 首歌曲");
+        assert_eq!(en.folder_loaded("Music", 1), "Loaded 1 song from Music");
+        assert_eq!(en.folder_loaded("Music", 2), "Loaded 2 songs from Music");
+        assert_eq!(zh.folder_loaded("Music", 2), "已从 Music 加载 2 首歌曲");
+        assert_ne!(en.folder_empty("Music"), zh.folder_empty("Music"));
+        assert_ne!(en.folder_dialog_failed("x"), zh.folder_dialog_failed("x"));
+        assert_eq!(en.filter_no_cover(), "No cover");
+        assert_eq!(zh.filter_no_cover(), "无封面");
+        assert_eq!(en.filter_no_lyrics(), "No lyrics");
+        assert_eq!(zh.filter_no_lyrics(), "无歌词");
+        assert_eq!(en.playlist_filtered_count(2, 5), "2 of 5 songs");
+        assert_eq!(zh.playlist_filtered_count(2, 5), "显示 2 / 5 首歌曲");
+        assert_ne!(en.playlist_search_placeholder(), zh.playlist_search_placeholder());
+        assert_ne!(en.playlist_no_results(), zh.playlist_no_results());
         assert_ne!(en.mb_hint(), zh.mb_hint());
         let filled_zh = zh.filled("乌鸦", "许嵩", "呼吸之野", 100, CoverOutcome::Added);
         assert!(filled_zh.contains("已从 MusicBrainz 填充"), "{filled_zh}");
@@ -825,7 +1112,6 @@ mod tests {
         assert_ne!(en.ne_title(), zh.ne_title());
         assert_ne!(en.ne_hint(), zh.ne_hint());
         assert_ne!(en.ne_search(), zh.ne_search());
-        assert_ne!(en.settings_netease_desc(), zh.settings_netease_desc());
         assert_ne!(en.netease_login_desc(), zh.netease_login_desc());
         assert_ne!(en.netease_credentials_missing(), zh.netease_credentials_missing());
         assert_ne!(en.netease_login_required(), zh.netease_login_required());
@@ -850,7 +1136,6 @@ mod tests {
         assert!(zh.ne_hint().contains("歌曲名"), "{}", zh.ne_hint());
         assert_eq!(en.settings_theme(), "Color theme");
         assert_eq!(zh.settings_theme(), "配色主题");
-        assert_ne!(en.settings_theme_desc(), zh.settings_theme_desc());
         assert_eq!(en.theme_name(ColorTheme::Default), "Default");
         assert_eq!(zh.theme_name(ColorTheme::Default), "默认");
         assert_eq!(en.theme_name(ColorTheme::Gruvbox), "Gruvbox");
@@ -862,16 +1147,48 @@ mod tests {
         assert_ne!(en.candidate_cancelled(), zh.candidate_cancelled());
         assert_ne!(en.candidate_resolving(), zh.candidate_resolving());
         assert_ne!(en.no_matches(), zh.no_matches());
+        assert_eq!(en.lyrics_netease_title(), "Lyrics from NetEase Cloud Music");
+        assert_eq!(zh.lyrics_netease_title(), "从网易云音乐查询歌词");
+        assert!(en.lyrics_netease_hint().contains("NetEase Cloud Music"));
+        assert!(zh.lyrics_netease_hint().contains("网易云音乐"));
+        assert_eq!(en.lyrics_lrclib_title(), "Lyrics from LRCLIB");
+        assert_eq!(zh.lyrics_lrclib_title(), "从 LRCLIB 查询歌词");
+        assert!(en.lyrics_lrclib_hint().contains("LRCLIB"));
+        assert!(zh.lyrics_lrclib_hint().contains("LRCLIB"));
+        assert_eq!(en.source_lrclib(), "LRCLIB");
+        assert_eq!(zh.source_lrclib(), "LRCLIB");
+        assert_eq!(en.lyrics_download(), "Download");
+        assert_eq!(zh.lyrics_download(), "下载");
+        assert!(en.lyrics_found_netease(2).contains("NetEase Cloud Music"));
+        assert!(zh.lyrics_found_netease(2).contains("网易云音乐"));
+        assert_eq!(zh.lyrics_source_netease(), "网易云音乐");
+        assert_eq!(
+            Language::ZhHant.texts().lyrics_found_netease(1),
+            "已從網易雲音樂找到 1 個歌詞結果，可預覽或下載。"
+        );
+        assert_eq!(en.lyrics_preview(), "Preview");
+        assert_eq!(zh.lyrics_preview(), "预览");
+        assert_eq!(en.lyrics_found(1), "Found 1 lyric result — preview or download one.");
+        assert_eq!(en.lyrics_found(2), "Found 2 lyric results — preview or download one.");
+        assert!(zh.lyrics_found(2).contains("2 个歌词结果"));
+        assert!(en.lyrics_searching_for("Song", "").contains("“Song”…"));
+        assert!(en.lyrics_searching_for("Song", "Artist").contains("by Artist"));
+        assert!(zh.lyrics_searching_for("乌鸦", "许嵩").contains("许嵩"));
+        assert!(en.lrclib_error(&LrclibError::Http(500)).contains("HTTP 500"));
+        assert!(zh.lrclib_error(&LrclibError::Http(500)).contains("LRCLIB 请求失败"));
+        assert!(zh.lrclib_error(&LrclibError::Network("x".into())).contains("连接 LRCLIB 失败"));
+        assert_eq!(Language::ZhHant.texts().lyrics_download(), "下載");
+        assert_eq!(Language::ZhHant.texts().lyrics_preview(), "預覽");
+        assert_eq!(en.lyrics_match_album(), "Album match");
+        assert_eq!(zh.lyrics_match_album(), "专辑匹配");
+        assert_eq!(en.lyrics_match_duration(), "Duration match");
+        assert_eq!(zh.lyrics_match_duration(), "时长匹配");
         assert_eq!(en.language_system(), "Follow system");
         assert_eq!(zh.language_system(), "跟随系统");
         assert_eq!(en.appearance_system(), "Follow system");
         assert_eq!(zh.appearance_system(), "跟随系统");
-        assert_ne!(en.settings_language_desc(), zh.settings_language_desc());
-        assert_ne!(en.settings_appearance_desc(), zh.settings_appearance_desc());
         assert!(en.netease_credentials_missing().contains("TAG_TUNE_NETEASE_APP_ID"));
         assert!(zh.netease_credentials_missing().contains("settings.json"));
-        assert!(en.settings_netease_desc().contains("TAG_TUNE_NETEASE_PRIVATE_KEY"));
-        assert!(zh.settings_netease_desc().contains("TAG_TUNE_NETEASE_PRIVATE_KEY"));
         assert_eq!(
             LanguagePreference::System
                 .resolve_for_locale(Some("zh-CN"))

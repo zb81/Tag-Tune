@@ -45,25 +45,7 @@ const MAX_COVER_BYTES: usize = 12 * 1024 * 1024;
 /// Upper bound for a candidate thumbnail image.
 const MAX_THUMBNAIL_BYTES: usize = 3 * 1024 * 1024;
 
-/// Metadata filled in from one MusicBrainz match.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LookupOutcome {
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub album_artist: String,
-    /// Release date as returned by MusicBrainz, usually `YYYY-MM-DD`.
-    pub year: String,
-    pub genre: String,
-    /// `number/total`, e.g. `1/10`; empty when the track number is not numeric.
-    pub track: String,
-    /// `position/total`, e.g. `2/2` or `1`; empty when unknown.
-    pub disc: String,
-    pub cover: Option<CoverArt>,
-    /// Why no cover could be fetched (network/CAA error), when applicable.
-    pub cover_error: Option<String>,
-    pub score: u32,
-}
+pub use crate::sources::model::LookupOutcome;
 
 /// One selectable MusicBrainz candidate. Each recording contributes one candidate using its
 /// best-ranked release; cover art is fetched only after the user chooses the candidate.

@@ -221,6 +221,15 @@ pub enum LookupSource {
     Netease,
 }
 
+/// Lyric lookup source selected in the editor's lyrics bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LyricsSource {
+    #[default]
+    Lrclib,
+    Netease,
+}
+
 /// Persisted user settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -232,6 +241,8 @@ pub struct Settings {
     pub theme: ColorTheme,
     /// Last selected metadata source (MusicBrainz or NetEase Cloud Music).
     pub lookup_source: LookupSource,
+    /// Last selected lyric source (NetEase Cloud Music or LRCLIB).
+    pub lyrics_source: LyricsSource,
     /// NetEase Cloud Music Open Platform AppID. Normally configured by manually editing
     /// `settings.json` or via `TAG_TUNE_NETEASE_APP_ID`; it is no longer shown in the UI.
     pub app_id: String,
@@ -646,6 +657,7 @@ mod tests {
             appearance: AppearancePreference::Light,
             theme: ColorTheme::Gruvbox,
             lookup_source: LookupSource::Netease,
+            lyrics_source: LyricsSource::Lrclib,
             app_id: "app-id-123".into(),
             private_key: "private-key-data".into(),
         };
@@ -656,6 +668,7 @@ mod tests {
         assert!(text.contains("\"light\""), "{text}");
         assert!(text.contains("\"gruvbox\""), "{text}");
         assert!(text.contains("\"netease\""), "{text}");
+        assert!(text.contains("\"lyrics_source\": \"lrclib\""), "{text}");
         assert!(text.contains("\"app-id-123\""), "{text}");
         assert!(text.contains("\"private-key-data\""), "{text}");
         assert_eq!(Settings::load_from(&path).unwrap(), settings);
@@ -697,6 +710,7 @@ mod tests {
         assert_eq!(loaded.appearance, AppearancePreference::System);
         assert_eq!(loaded.theme, ColorTheme::Default);
         assert_eq!(loaded.lookup_source, LookupSource::MusicBrainz);
+        assert_eq!(loaded.lyrics_source, LyricsSource::Lrclib);
         assert_eq!(loaded.app_id, "");
         assert_eq!(loaded.private_key, "");
 

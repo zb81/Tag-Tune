@@ -1,5 +1,6 @@
 //! GPUI application state and view for the tag editor.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,25 +11,30 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     label::Label,
-    scroll::{ScrollableElement as _, ScrollbarMode},
+    scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode},
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Div, Entity, ExternalPaths, FontWeight, Hsla, Image, ImageFormat, MouseButton,
-    ObjectFit, PathPromptOptions, Role, SharedString, Subscription, Window, WindowAppearance, div,
-    img, px, relative, rgb,
+    AnyElement, App, Context, Div, Entity, ExternalPaths, FontWeight, Hsla, Image, ImageFormat,
+    MouseButton,
+    ListSizingBehavior, ObjectFit, PathPromptOptions, Role, ScrollStrategy, SharedString,
+    Subscription, UniformListScrollHandle, Window, WindowAppearance, div, img, px, relative, rgb,
+    uniform_list,
 };
 use qrcode::{Color as QrColor, QrCode};
 
 use crate::chinese::ChineseVariant;
 use crate::i18n::{CoverOutcome, Texts};
+use crate::library::{self, SongEntry};
+use crate::lrclib;
 use crate::musicbrainz::{self, LookupOutcome};
 use crate::netease::{self, NeteaseError, NeteaseSession, QrLogin, QrPoll};
 use crate::settings::{
-    Appearance, AppearancePreference, ColorTheme, LanguagePreference, LookupSource, Settings,
-    UiSize,
+    Appearance, AppearancePreference, ColorTheme, LanguagePreference, LookupSource,
+    LyricsSource as LyricSource, Settings, UiSize,
 };
-use crate::tags::{self, AUDIO_EXTENSIONS, CoverArt, CoverChange, LoadedTrack, TagFields};
+use crate::sources::{LyricCandidate, SourceId};
+use crate::tags::{self, CoverArt, CoverChange, LoadedTrack, TagFields};
 
 /// Severity of the message shown in the status bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +74,8 @@ struct TrackInfo {
     audio_line: String,
     /// Stream format details, e.g. `24-bit · 44.1 kHz · Stereo`.
     audio_detail: String,
+    /// Audio duration in seconds, used to rank lyric candidates.
+    duration_secs: Option<f64>,
 }
 
 /// The nine text inputs of the tag form.
@@ -189,6 +197,100 @@ impl CandidateList {
     }
 }
 
+/// Which attributes of the current song a lyric candidate matches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LyricMatch {
+    album: bool,
+    duration: bool,
+}
+
+impl LyricMatch {
+    fn score(self) -> u8 {
+        u8::from(self.album) + u8::from(self.duration)
+    }
+
+    fn is_full(self) -> bool {
+        self.album && self.duration
+    }
+}
+
+/// Allowed difference between the audio duration and a candidate's duration.
+const LYRIC_DURATION_TOLERANCE_SECS: f64 = 3.0;
+
+fn album_names_match(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    !a.is_empty() && !b.is_empty() && a.to_lowercase() == b.to_lowercase()
+}
+
+fn lyric_durations_match(audio: Option<f64>, candidate: Option<f64>) -> bool {
+    match (audio, candidate) {
+        (Some(audio), Some(candidate)) if audio > 0.0 && candidate > 0.0 => {
+            (audio - candidate).abs() <= LYRIC_DURATION_TOLERANCE_SECS
+        }
+        _ => false,
+    }
+}
+
+/// Sorts lyric candidates so those matching the song's album and/or duration come first, keeping
+/// the service order for ties. Returns the ranked candidates alongside their match flags.
+fn rank_lyric_candidates(
+    candidates: Vec<LyricCandidate>,
+    song_album: &str,
+    song_duration: Option<f64>,
+) -> (Vec<LyricCandidate>, Vec<LyricMatch>) {
+    let mut ranked: Vec<(LyricCandidate, LyricMatch)> = candidates
+        .into_iter()
+        .map(|candidate| {
+            let matched = LyricMatch {
+                album: album_names_match(song_album, &candidate.album),
+                duration: lyric_durations_match(song_duration, candidate.duration_secs),
+            };
+            (candidate, matched)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.score().cmp(&a.1.score()));
+    ranked.into_iter().unzip()
+}
+
+/// Open lyric-results popup state.
+struct LyricsPopup {
+    candidates: Vec<LyricCandidate>,
+    /// Album/duration match flags aligned with `candidates`.
+    matches: Vec<LyricMatch>,
+    /// Candidate whose lyric text is currently expanded, if any.
+    preview: Option<usize>,
+    source: LyricSource,
+}
+
+/// Result of the background lyric lookup for the source selected in the lyrics bar.
+enum LyricSearchOutcome {
+    Found {
+        candidates: Vec<LyricCandidate>,
+        source: LyricSource,
+    },
+    Empty,
+    FailedLrclib(lrclib::LrclibError),
+    FailedNetease(NeteaseError),
+}
+
+fn netease_lyric_candidates(items: Vec<netease::NeteaseLyric>) -> Vec<LyricCandidate> {
+    items
+        .into_iter()
+        .map(|item| LyricCandidate {
+            source: SourceId::new("netease"),
+            id: item.song_id,
+            title: item.title,
+            artist: item.artist,
+            album: item.album,
+            duration_secs: item.duration_secs,
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some(item.lyrics),
+        })
+        .collect()
+}
+
 /// Parses a 1-based page number typed into the picker's jump box and clamps it to the available
 /// pages. Returns the zero-based target page, or `None` for empty/non-numeric input.
 fn parse_page_jump(input: &str, page_count: usize) -> Option<usize> {
@@ -237,10 +339,52 @@ pub struct TagTuneApp {
     candidate_resolving: bool,
     /// Which candidate row is currently being resolved (for its loading indicator).
     candidate_selected: Option<usize>,
+    /// True while a lyric search request is in flight.
+    lyrics_pending: bool,
+    /// Invalidates lyric search tasks after closing the popup or switching songs.
+    lyrics_seq: u64,
+    /// Lyric results waiting for the user to preview or download one.
+    lyrics_popup: Option<LyricsPopup>,
+    /// Folder opened as the current song list, or `None` after opening single files.
+    folder: Option<PathBuf>,
+    /// Songs listed in the left sidebar's playlist card; clicking a row loads it.
+    songs: Vec<SongEntry>,
+    /// Index into `songs` of the track currently shown in the editor.
+    current_song: Option<usize>,
+    /// Indices into `songs` matching the current search text and filters, in list order.
+    visible_songs: Vec<usize>,
+    /// Search box above the song list (matches title, artist or file name).
+    playlist_search: Entity<InputState>,
+    /// Trimmed, lower-cased search text that `visible_songs` was last computed for.
+    applied_search_query: String,
+    /// Show only songs without embedded cover art.
+    filter_no_cover: bool,
+    /// Show only songs without a sibling lyric file of the same name.
+    filter_no_lyrics: bool,
+    /// Scroll state of the virtualized song list.
+    playlist_scroll: UniformListScrollHandle,
+    /// True while a folder is being scanned/read in the background.
+    folder_loading: bool,
+    /// Invalidates background folder scans once another folder or file is opened.
+    folder_seq: u64,
 }
 
 fn logo_image() -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Png, crate::LOGO.to_vec()))
+}
+
+/// Custom music-note icon for the "Open audio file" buttons. It is drawn from embedded SVG
+/// bytes so it does not depend on the component icon bundle, which has no music glyph.
+const MUSIC_ICON: &[u8] = include_bytes!("../assets/icons/music.svg");
+/// Custom list-with-note icon for the song list card header.
+const PLAYLIST_ICON: &[u8] = include_bytes!("../assets/icons/playlist.svg");
+
+fn music_icon() -> Icon {
+    Icon::default().data(MUSIC_ICON)
+}
+
+fn playlist_icon() -> Icon {
+    Icon::default().data(PLAYLIST_ICON)
 }
 
 /// Decodes raw image bytes (cover art or picker thumbnails) for `img()`.
@@ -288,9 +432,7 @@ pub fn demo_track() -> LoadedTrack {
 
 /// Whether `path` has one of the audio extensions the editor opens.
 pub fn is_audio_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| AUDIO_EXTENSIONS.iter().any(|allowed| allowed.eq_ignore_ascii_case(ext)))
+    tags::is_audio_path(path)
 }
 
 fn hex_color(value: u32) -> Hsla {
@@ -450,8 +592,23 @@ impl TagTuneApp {
         let page_placeholder = texts.candidates_jump_placeholder();
         let candidate_page_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(page_placeholder));
+        let search_placeholder = texts.playlist_search_placeholder();
+        let playlist_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder));
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &playlist_search,
+            window,
+            |this: &mut Self, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.refilter_songs(cx);
+                    this.playlist_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } | InputEvent::Focus | InputEvent::Blur => {}
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &candidate_page_input,
             window,
@@ -537,6 +694,20 @@ impl TagTuneApp {
             candidate_page_input,
             candidate_resolving: false,
             candidate_selected: None,
+            lyrics_pending: false,
+            lyrics_seq: 0,
+            lyrics_popup: None,
+            folder: None,
+            songs: Vec::new(),
+            current_song: None,
+            visible_songs: Vec::new(),
+            playlist_search,
+            applied_search_query: String::new(),
+            filter_no_cover: false,
+            filter_no_lyrics: false,
+            playlist_scroll: UniformListScrollHandle::new(),
+            folder_loading: false,
+            folder_seq: 0,
         }
     }
 
@@ -619,6 +790,16 @@ impl TagTuneApp {
         cx.notify();
     }
 
+    /// Switches the lyric lookup source used by the editor's lyrics bar.
+    pub fn set_lyrics_source(&mut self, source: LyricSource, cx: &mut Context<Self>) {
+        if self.lyrics_pending || self.settings.lyrics_source == source {
+            return;
+        }
+        self.settings.lyrics_source = source;
+        self.persist_settings();
+        cx.notify();
+    }
+
     /// Changes the interface size (small / medium / large), re-themes and persists.
     pub fn set_size(&mut self, size: UiSize, cx: &mut Context<Self>) {
         if self.settings.size == size {
@@ -661,6 +842,9 @@ impl TagTuneApp {
         let jump_placeholder = texts.candidates_jump_placeholder();
         self.candidate_page_input
             .update(cx, |state, cx| state.set_placeholder(jump_placeholder, window, cx));
+        let search_placeholder = texts.playlist_search_placeholder();
+        self.playlist_search
+            .update(cx, |state, cx| state.set_placeholder(search_placeholder, window, cx));
         self.persist_settings();
         cx.notify();
     }
@@ -741,6 +925,9 @@ impl TagTuneApp {
         self.candidates = None;
         self.candidate_resolving = false;
         self.candidate_selected = None;
+        self.lyrics_seq = self.lyrics_seq.wrapping_add(1);
+        self.lyrics_pending = false;
+        self.lyrics_popup = None;
     }
 
     fn set_status(&mut self, status: Status, cx: &mut Context<Self>) {
@@ -748,12 +935,26 @@ impl TagTuneApp {
         cx.notify();
     }
 
-    /// Loads an audio file into the editor, replacing any open track.
+    /// Loads a single audio file into the editor, replacing any open track and the song list.
     pub fn open_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_lookup();
+        self.folder_seq = self.folder_seq.wrapping_add(1);
+        self.folder_loading = false;
         match tags::load(path) {
             Ok(track) => {
+                // A single file is a one-row list, so the playlist column always reflects what
+                // is open, including its cover/lyrics state for the filters.
+                let entry = SongEntry::from_loaded_fields(
+                    path.to_path_buf(),
+                    &track.fields,
+                    track.cover.is_some(),
+                );
+                self.folder = None;
+                self.songs = vec![entry];
+                self.current_song = Some(0);
                 self.install_track(track, window, cx);
+                self.refilter_songs(cx);
+                self.playlist_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 let name = self.track.as_ref().map_or_else(String::new, |info| info.file_name.clone());
                 self.status = Some(Status::info(self.texts().loaded(&name)));
             }
@@ -764,6 +965,153 @@ impl TagTuneApp {
         cx.notify();
     }
 
+    /// Scans `folder` recursively in the background, lists its audio files in the left sidebar
+    /// and opens the first song. Any pending lookup or older scan is discarded.
+    pub fn open_folder(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !folder.is_dir() {
+            let message = self.texts().folder_not_found(&folder.display().to_string());
+            self.set_status(Status::error(message), cx);
+            return;
+        }
+        self.cancel_lookup();
+        self.folder_seq = self.folder_seq.wrapping_add(1);
+        let seq = self.folder_seq;
+        self.folder_loading = true;
+        self.status = Some(Status::info(self.texts().folder_scanning()));
+        cx.notify();
+
+        let folder = folder.to_path_buf();
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let scan_folder = folder.clone();
+            let songs = executor
+                .spawn(async move { library::load_folder(&scan_folder) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if seq != this.folder_seq {
+                    return;
+                }
+                this.folder_loading = false;
+                if songs.is_empty() {
+                    let message = this.texts().folder_empty(&folder.display().to_string());
+                    this.status = Some(Status::error(message));
+                    cx.notify();
+                    return;
+                }
+                let count = songs.len();
+                this.folder = Some(folder.clone());
+                this.songs = songs;
+                this.current_song = None;
+                this.refilter_songs(cx);
+                this.playlist_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                // `load_song` reports a detailed error when the first song cannot be parsed;
+                // otherwise the status summarizes the whole folder.
+                if this.load_song(0, window, cx) {
+                    let message = this.texts().folder_loaded(&folder.display().to_string(), count);
+                    this.status = Some(Status::info(message));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Loads the song list row at `index` into the editor after the user clicked it.
+    pub fn select_song(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.songs.len() {
+            return;
+        }
+        if self.current_song == Some(index) && self.track.is_some() {
+            return;
+        }
+        self.load_song(index, window, cx);
+    }
+
+    /// Recomputes which songs are listed from the current search text and filters.
+    ///
+    /// The list keeps the folder's natural order; a song must pass every active condition
+    /// (search text, "No cover", "No lyrics").
+    pub(crate) fn refilter_songs(&mut self, cx: &App) {
+        let query = self.playlist_search.read(cx).value().trim().to_lowercase();
+        self.applied_search_query = query.clone();
+        let no_cover = self.filter_no_cover;
+        let no_lyrics = self.filter_no_lyrics;
+        if query.is_empty() && !no_cover && !no_lyrics {
+            self.visible_songs = (0..self.songs.len()).collect();
+            return;
+        }
+        self.visible_songs = self
+            .songs
+            .iter()
+            .enumerate()
+            .filter(|(_, song)| {
+                if no_cover && song.has_cover {
+                    return false;
+                }
+                if no_lyrics && song.has_lyrics {
+                    return false;
+                }
+                query.is_empty() || song.matches_search(&query)
+            })
+            .map(|(index, _)| index)
+            .collect();
+    }
+
+    fn after_filter_change(&mut self, cx: &mut Context<Self>) {
+        self.refilter_songs(cx);
+        self.playlist_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// Sets the song-list search box (used by the clear button and tests) and re-filters.
+    pub fn set_playlist_search(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.playlist_search
+            .update(cx, |state, cx| state.set_value(query, window, cx));
+        self.after_filter_change(cx);
+    }
+
+    pub fn clear_playlist_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_playlist_search("", window, cx);
+    }
+
+    pub fn toggle_no_cover_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_no_cover = !self.filter_no_cover;
+        self.after_filter_change(cx);
+    }
+
+    pub fn toggle_no_lyrics_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_no_lyrics = !self.filter_no_lyrics;
+        self.after_filter_change(cx);
+    }
+
+    /// Loads the song list row at `index`, marking it as the current row on success.
+    fn load_song(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.songs.get(index).map(|song| song.path.clone()) else {
+            return false;
+        };
+        self.cancel_lookup();
+        match tags::load(&path) {
+            Ok(track) => {
+                self.current_song = Some(index);
+                self.install_track(track, window, cx);
+                let name = self.track.as_ref().map_or_else(String::new, |info| info.file_name.clone());
+                self.status = Some(Status::info(self.texts().loaded(&name)));
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.status = Some(Status::error(err.to_string()));
+                cx.notify();
+                false
+            }
+        }
+    }
+
     fn install_track(&mut self, track: LoadedTrack, window: &mut Window, cx: &mut Context<Self>) {
         let file_name = track
             .path
@@ -772,6 +1120,11 @@ impl TagTuneApp {
             .unwrap_or_else(|| track.path.display().to_string());
         let audio_line = track.audio.as_ref().map(tags::AudioInfo::headline).unwrap_or_default();
         let audio_detail = track.audio.as_ref().map(tags::AudioInfo::detail).unwrap_or_default();
+        let duration_secs = track
+            .audio
+            .as_ref()
+            .map(|audio| audio.duration_secs)
+            .filter(|secs| *secs > 0.0);
         self.set_inputs(&track.fields, window, cx);
         self.saved = track.fields.clone();
         self.saved_cover = track.cover.clone();
@@ -784,18 +1137,67 @@ impl TagTuneApp {
             format: track.format,
             audio_line,
             audio_detail,
+            duration_secs,
         });
     }
 
-    /// Opens the first supported audio file from a drop; reports an error when there is none.
+    /// Handles paths dropped onto the window: a folder becomes the song list (recursively
+    /// scanned), several audio files become a list of those files, and a single audio file is
+    /// opened directly. Reports an error when nothing usable was dropped.
     pub fn open_dropped(&mut self, files: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        match files.iter().find(|path| is_audio_path(path)) {
-            Some(path) => self.open_path(path, window, cx),
-            None => {
+        if let Some(folder) = files.iter().find(|path| path.is_dir()) {
+            self.open_folder(folder, window, cx);
+            return;
+        }
+        let audio: Vec<PathBuf> = files
+            .iter()
+            .filter(|path| is_audio_path(path))
+            .cloned()
+            .collect();
+        match audio.len() {
+            0 => {
                 let message = self.texts().unsupported_drop();
                 self.set_status(Status::error(message), cx);
             }
+            1 => self.open_path(&audio[0], window, cx),
+            _ => {
+                self.cancel_lookup();
+                self.folder_seq = self.folder_seq.wrapping_add(1);
+                self.folder_loading = false;
+                self.folder = None;
+                self.songs = library::songs_from_paths(&audio);
+                self.current_song = None;
+                self.refilter_songs(cx);
+                self.playlist_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                self.load_song(0, window, cx);
+            }
         }
+    }
+
+    fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = rx.await;
+            let _ = this.update_in(cx, |this, window, cx| match picked {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.first() {
+                        this.open_folder(path, window, cx);
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    let message = this.texts().folder_dialog_failed(&err.to_string());
+                    this.set_status(Status::error(message), cx);
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
     }
 
     fn open_audio_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -924,6 +1326,14 @@ impl TagTuneApp {
                 self.saved = fields;
                 self.saved_cover = self.cover.clone();
                 self.cover_dirty = false;
+                // Keep the matching song-list row in sync with the saved title/artist/cover so
+                // search, the "No cover" filter and the row text reflect the file on disk.
+                let has_cover = self.cover.is_some();
+                if let Some(entry) = self.current_song.and_then(|index| self.songs.get_mut(index)) {
+                    entry.has_cover = has_cover;
+                    entry.refresh_from_fields(&self.saved);
+                }
+                self.refilter_songs(cx);
                 self.status = Some(Status::success(self.texts().saved(&file_name)));
             }
             Err(err) => {
@@ -1546,6 +1956,268 @@ impl TagTuneApp {
         .detach();
     }
 
+    /// Searches the lyric source selected in the lyrics bar for lyrics matching the current
+    /// form's Title and Artist.
+    pub fn start_lyric_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.track.as_ref().map(|info| info.path.clone()) else {
+            let message = self.texts().lyrics_needs_file();
+            self.set_status(Status::error(message), cx);
+            return;
+        };
+        let title = self.inputs.title.read(cx).value().trim().to_string();
+        let artist = self.inputs.artist.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            let message = self.texts().lyrics_missing_title();
+            self.set_status(Status::error(message), cx);
+            return;
+        }
+
+        let source = self.settings.lyrics_source;
+        let netease_ctx = if source == LyricSource::Netease {
+            let (app_id, private_key) = self.netease_credentials();
+            if app_id.is_empty() || private_key.is_empty() {
+                let message = self.texts().netease_credentials_missing();
+                self.set_status(Status::error(message), cx);
+                return;
+            }
+            if !self.netease_session.is_valid_for(&app_id, netease::now_ms()) {
+                if self.netease_session.user_session {
+                    self.netease_session.clear_user_token();
+                    self.persist_session();
+                }
+                let message = self.texts().netease_login_required();
+                self.status = Some(Status::info(message));
+                self.start_qr_login(window, cx);
+                return;
+            }
+            self.ensure_netease_device_id();
+            Some((
+                app_id,
+                private_key,
+                self.netease_session.device_id.clone(),
+                self.netease_session.access_token.clone(),
+            ))
+        } else {
+            None
+        };
+
+        self.lyrics_seq = self.lyrics_seq.wrapping_add(1);
+        let seq = self.lyrics_seq;
+        self.lyrics_pending = true;
+        self.lyrics_popup = None;
+        let message = self.texts().lyrics_searching_for(&title, &artist);
+        self.status = Some(Status::info(message));
+        cx.notify();
+
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let search_title = title.clone();
+            let search_artist = artist.clone();
+            let outcome = executor
+                .spawn(async move {
+                    match source {
+                        LyricSource::Netease => {
+                            let keyword = if search_artist.is_empty() {
+                                search_title.clone()
+                            } else {
+                                format!("{search_title} {search_artist}")
+                            };
+                            let Some((app_id, private_key, device_id, access_token)) =
+                                netease_ctx
+                            else {
+                                return LyricSearchOutcome::FailedNetease(
+                                    NeteaseError::InvalidConfig(
+                                        "NetEase credentials are not configured.".into(),
+                                    ),
+                                );
+                            };
+                            match netease::search_lyrics(
+                                &app_id,
+                                &private_key,
+                                &device_id,
+                                &access_token,
+                                &keyword,
+                                5,
+                            ) {
+                                Ok(items) if !items.is_empty() => LyricSearchOutcome::Found {
+                                    candidates: netease_lyric_candidates(items),
+                                    source: LyricSource::Netease,
+                                },
+                                Ok(_) => LyricSearchOutcome::Empty,
+                                Err(err) => LyricSearchOutcome::FailedNetease(err),
+                            }
+                        }
+                        LyricSource::Lrclib => {
+                            match lrclib::search(&search_title, &search_artist, "") {
+                                Ok(candidates) if !candidates.is_empty() => {
+                                    LyricSearchOutcome::Found {
+                                        candidates,
+                                        source: LyricSource::Lrclib,
+                                    }
+                                }
+                                Ok(_) => LyricSearchOutcome::Empty,
+                                Err(err) => LyricSearchOutcome::FailedLrclib(err),
+                            }
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if seq != this.lyrics_seq {
+                    return;
+                }
+                this.lyrics_pending = false;
+                if this.track.as_ref().map(|info| &info.path) != Some(&path) {
+                    cx.notify();
+                    return;
+                }
+                match outcome {
+                    LyricSearchOutcome::Found { candidates, source } => {
+                        this.show_lyric_results_from(candidates, source, cx)
+                    }
+                    LyricSearchOutcome::Empty => {
+                        let message = this.texts().lyrics_no_matches();
+                        this.status = Some(Status::error(message));
+                        cx.notify();
+                    }
+                    LyricSearchOutcome::FailedLrclib(err) => {
+                        let message = this.texts().lrclib_error(&err);
+                        this.status = Some(Status::error(message));
+                        cx.notify();
+                    }
+                    LyricSearchOutcome::FailedNetease(NeteaseError::LoginRequired) => {
+                        this.netease_session.clear_user_token();
+                        this.persist_session();
+                        let message = this.texts().netease_login_required();
+                        this.status = Some(Status::error(message));
+                        cx.notify();
+                        this.start_qr_login(window, cx);
+                    }
+                    LyricSearchOutcome::FailedNetease(err) => {
+                        let message = this.texts().netease_error(&err);
+                        this.status = Some(Status::error(message));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the lyric-results popup for non-empty LRCLIB results, or reports no matches.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    fn show_lyric_results(
+        &mut self,
+        candidates: Vec<LyricCandidate>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_lyric_results_from(candidates, LyricSource::Lrclib, cx);
+    }
+
+    /// Opens the lyric-results popup for non-empty results from `source`.
+    fn show_lyric_results_from(
+        &mut self,
+        candidates: Vec<LyricCandidate>,
+        source: LyricSource,
+        cx: &mut Context<Self>,
+    ) {
+        if candidates.is_empty() {
+            self.lyrics_popup = None;
+            let message = self.texts().lyrics_no_matches();
+            self.status = Some(Status::error(message));
+            cx.notify();
+            return;
+        }
+        let song_album = self.inputs.album.read(cx).value().trim().to_string();
+        let song_duration = self.track.as_ref().and_then(|info| info.duration_secs);
+        let (candidates, matches) =
+            rank_lyric_candidates(candidates, &song_album, song_duration);
+        let count = candidates.len();
+        self.lyrics_popup = Some(LyricsPopup {
+            candidates,
+            matches,
+            preview: None,
+            source,
+        });
+        let message = match source {
+            LyricSource::Lrclib => self.texts().lyrics_found(count),
+            LyricSource::Netease => self.texts().lyrics_found_netease(count),
+        };
+        self.status = Some(Status::info(message));
+        cx.notify();
+    }
+
+    /// Expands or collapses the lyric text preview for candidate `index`.
+    pub fn toggle_lyric_preview(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(popup) = self.lyrics_popup.as_mut() else {
+            return;
+        };
+        if index >= popup.candidates.len() || !popup.candidates[index].has_lyrics() {
+            return;
+        }
+        popup.preview = if popup.preview == Some(index) {
+            None
+        } else {
+            Some(index)
+        };
+        cx.notify();
+    }
+
+    /// Closes the lyric-results popup without writing anything.
+    pub fn close_lyrics_popup(&mut self, cx: &mut Context<Self>) {
+        if self.lyrics_popup.is_none() {
+            return;
+        }
+        self.lyrics_seq = self.lyrics_seq.wrapping_add(1);
+        self.lyrics_popup = None;
+        let message = self.texts().lyrics_cancelled();
+        self.status = Some(Status::info(message));
+        cx.notify();
+    }
+
+    /// Saves candidate `index`'s lyrics as `<song stem>.lrc` next to the open audio file.
+    pub fn download_lyric_candidate(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(candidate) = self
+            .lyrics_popup
+            .as_ref()
+            .and_then(|popup| popup.candidates.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(lyrics) = candidate.lyrics().map(str::to_string) else {
+            let message = self.texts().lyrics_no_text();
+            self.set_status(Status::error(message), cx);
+            return;
+        };
+        let Some(path) = self.track.as_ref().map(|info| info.path.clone()) else {
+            let message = self.texts().lyrics_needs_file();
+            self.set_status(Status::error(message), cx);
+            return;
+        };
+        match lrclib::save_lrc(&path, &lyrics) {
+            Ok(lrc_path) => {
+                self.lyrics_seq = self.lyrics_seq.wrapping_add(1);
+                self.lyrics_popup = None;
+                // Refresh the matching song-list row so the "No lyrics" filter and badge update.
+                if let Some(entry) = self.current_song.and_then(|i| self.songs.get_mut(i)) {
+                    entry.has_lyrics = true;
+                    entry.lyrics_path = Some(lrc_path.clone());
+                }
+                self.refilter_songs(cx);
+                let display = lrc_path.display().to_string();
+                let message = self.texts().lyrics_downloaded(&display);
+                self.status = Some(Status::success(message));
+            }
+            Err(err) => {
+                let message = self.texts().lyrics_save_failed(&err.to_string());
+                self.status = Some(Status::error(message));
+            }
+        }
+        cx.notify();
+    }
+
     /// Opens the NetEase QR sign-in overlay and starts creating a QR code in the background.
     pub fn start_qr_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (app_id, private_key) = self.netease_credentials();
@@ -1916,11 +2588,29 @@ impl TagTuneApp {
             )
             .child(div().h(px(4.)))
             .child(
-                Button::new("open-empty")
-                    .primary()
-                    .label(tx.open_audio())
-                    .icon(IconName::FolderOpen)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_audio_dialog(window, cx))),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Button::new("open-empty")
+                            .primary()
+                            .label(tx.open_audio())
+                            .icon(music_icon())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_audio_dialog(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("open-folder-empty")
+                            .label(tx.open_folder())
+                            .icon(IconName::FolderOpen)
+                            .loading(self.folder_loading)
+                            .disabled(self.folder_loading)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_folder_dialog(window, cx)
+                            })),
+                    ),
             )
             .child(
                 Label::new(tx.empty_hint())
@@ -1943,6 +2633,7 @@ impl TagTuneApp {
             .gap_1()
             .child(
                 Label::new(label)
+                    .id(SharedString::from(format!("{id}-label")))
                     .text_size(px(12. * scale))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground),
@@ -1959,6 +2650,359 @@ impl TagTuneApp {
             )
     }
 
+    /// Lyrics lookup card with its own NetEase / LRCLIB source switch. Kept in its own function
+    /// so its element tree does not grow the stack frame of `render_editor` in debug builds.
+    #[inline(never)]
+    fn render_lyrics_bar(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme().clone();
+        let tx = self.texts();
+        let s = self.settings.size.scale();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let card = theme.secondary;
+        let source = self.settings.lyrics_source;
+        let is_netease = source == LyricSource::Netease;
+        let (title, hint) = if is_netease {
+            (tx.lyrics_netease_title(), tx.lyrics_netease_hint())
+        } else {
+            (tx.lyrics_lrclib_title(), tx.lyrics_lrclib_hint())
+        };
+        let lyrics_search_label =
+            if self.lyrics_pending { tx.lyrics_searching() } else { tx.lyrics_search() };
+        let mut controls = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(self.lyrics_source_button(
+                cx,
+                "lyrics-source-lrclib",
+                tx.source_lrclib(),
+                !is_netease,
+                LyricSource::Lrclib,
+            ))
+            .child(self.lyrics_source_button(
+                cx,
+                "lyrics-source-netease",
+                tx.source_netease(),
+                is_netease,
+                LyricSource::Netease,
+            ))
+            .child(div().flex_1());
+        if is_netease {
+            let signed_in = self.netease_signed_in();
+            let (app_id, private_key) = self.netease_credentials();
+            let credentials_ready = !app_id.is_empty() && !private_key.is_empty();
+            let account_dot = if signed_in {
+                theme.success
+            } else if credentials_ready {
+                muted
+            } else {
+                theme.danger
+            };
+            let account_label = if signed_in {
+                tx.netease_signed_in_short()
+            } else if credentials_ready {
+                tx.netease_signed_out_short()
+            } else {
+                tx.netease_credentials_short()
+            };
+            let login_label = if signed_in { tx.netease_relogin() } else { tx.netease_login() };
+            controls = controls
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(7.)).rounded_full().bg(account_dot))
+                        .child(
+                            Label::new(account_label)
+                                .text_size(px(12. * s))
+                                .text_color(muted),
+                        ),
+                )
+                .child(
+                    Button::new("lyrics-netease-login")
+                        .small()
+                        .label(login_label)
+                        .on_click(cx.listener(|this, _, window, cx| this.start_qr_login(window, cx))),
+                );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .min_h(px(132. * s))
+            .p_3()
+            .rounded(px(12. * s))
+            .bg(card)
+            .border_1()
+            .border_color(border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(34. * s))
+                            .h(px(34. * s))
+                            .flex_shrink_0()
+                            .rounded(px(8. * s))
+                            .bg(theme.accent)
+                            .child(
+                                Label::new("LRC")
+                                    .text_size(px(10. * s))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.accent_foreground),
+                            ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Label::new(title)
+                                .text_size(px(13. * s))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg),
+                        ),
+                    )
+                    .child(
+                        Button::new("lyrics-search")
+                            .flex_shrink_0()
+                            .label(lyrics_search_label)
+                            .icon(IconName::Globe)
+                            .loading(self.lyrics_pending)
+                            .disabled(self.lyrics_pending)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_lyric_search(window, cx)
+                            })),
+                    ),
+            )
+            .child(Label::new(hint).w_full().text_size(px(12. * s)).text_color(muted))
+            .child(controls)
+    }
+
+    /// Metadata lookup card (MusicBrainz / NetEase Cloud Music). Kept separate from
+    /// `render_editor` so debug builds keep small stack frames on the Windows main thread.
+    #[inline(never)]
+    fn render_lookup_bar(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme().clone();
+        let tx = self.texts();
+        let s = self.settings.size.scale();
+        let muted = theme.muted_foreground;
+        let fg = theme.foreground;
+        let border = theme.border;
+        let card = theme.secondary;
+
+        let source = self.settings.lookup_source;
+        let is_mb = source == LookupSource::MusicBrainz;
+        let badge_label = if is_mb { "MB" } else { "NE" };
+        let (source_title, source_hint, search_label) = if is_mb {
+            (
+                tx.mb_title(),
+                tx.mb_hint(),
+                if self.lookup_pending { tx.mb_searching() } else { tx.mb_search() },
+            )
+        } else {
+            (
+                tx.ne_title(),
+                tx.ne_hint(),
+                if self.lookup_pending { tx.ne_searching() } else { tx.ne_search() },
+            )
+        };
+        let signed_in = self.netease_signed_in();
+        let mut lookup_controls = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(self.source_button(
+                cx,
+                "lookup-source-musicbrainz",
+                tx.source_musicbrainz(),
+                is_mb,
+                LookupSource::MusicBrainz,
+            ))
+            .child(self.source_button(
+                cx,
+                "lookup-source-netease",
+                tx.source_netease(),
+                !is_mb,
+                LookupSource::Netease,
+            ))
+            .child(div().flex_1());
+        if !is_mb {
+            let (app_id, private_key) = self.netease_credentials();
+            let credentials_ready = !app_id.is_empty() && !private_key.is_empty();
+            let account_dot = if signed_in {
+                theme.success
+            } else if credentials_ready {
+                muted
+            } else {
+                theme.danger
+            };
+            let account_label = if signed_in {
+                tx.netease_signed_in_short()
+            } else if credentials_ready {
+                tx.netease_signed_out_short()
+            } else {
+                tx.netease_credentials_short()
+            };
+            let login_label = if signed_in { tx.netease_relogin() } else { tx.netease_login() };
+            lookup_controls = lookup_controls
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(7.)).rounded_full().bg(account_dot))
+                        .child(
+                            Label::new(account_label)
+                                .text_size(px(12. * s))
+                                .text_color(muted),
+                        ),
+                )
+                .child(
+                    Button::new("netease-login")
+                        .small()
+                        .label(login_label)
+                        .on_click(cx.listener(|this, _, window, cx| this.start_qr_login(window, cx))),
+                );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .min_h(px(132. * s))
+            .p_3()
+            .rounded(px(12. * s))
+            .bg(card)
+            .border_1()
+            .border_color(border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(34. * s))
+                            .h(px(34. * s))
+                            .flex_shrink_0()
+                            .rounded(px(8. * s))
+                            .bg(theme.accent)
+                            .child(
+                                Label::new(badge_label)
+                                    .text_size(px(11. * s))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.accent_foreground),
+                            ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Label::new(source_title)
+                                .text_size(px(13. * s))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg),
+                        ),
+                    )
+                    .child(
+                        Button::new("lookup-search")
+                            .flex_shrink_0()
+                            .label(search_label)
+                            .icon(IconName::Globe)
+                            .loading(self.lookup_pending)
+                            .disabled(self.lookup_pending)
+                            .on_click(cx.listener(|this, _, window, cx| this.start_lookup(window, cx))),
+                    ),
+            )
+            .child(
+                Label::new(source_hint)
+                    .w_full()
+                    .text_size(px(12. * s))
+                    .text_color(muted),
+            )
+            .child(lookup_controls)
+    }
+
+    /// Editable tag form card, split out of `render_editor` to keep stack frames small.
+    #[inline(never)]
+    fn render_tag_form(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme().clone();
+        let tx = self.texts();
+        let s = self.settings.size.scale();
+        let border = theme.border;
+        let card = theme.secondary;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(12. * s))
+            .bg(card)
+            .border_1()
+            .border_color(border)
+            .child(self.render_field(tx.title(), &self.inputs.title, "field-title", &theme, s))
+            .child(self.render_field(tx.artist(), &self.inputs.artist, "field-artist", &theme, s))
+            .child(self.render_field(tx.album(), &self.inputs.album, "field-album", &theme, s))
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().child(self.render_field(
+                        tx.album_artist(),
+                        &self.inputs.album_artist,
+                        "field-album-artist",
+                        &theme,
+                        s,
+                    )))
+                    .child(div().flex_1().min_w_0().child(self.render_field(
+                        tx.genre(),
+                        &self.inputs.genre,
+                        "field-genre",
+                        &theme,
+                        s,
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(div().w(px(132. * s)).flex_shrink_0().child(self.render_field(
+                        tx.year(),
+                        &self.inputs.year,
+                        "field-year",
+                        &theme,
+                        s,
+                    )))
+                    .child(div().flex_1().min_w_0().child(self.render_field(
+                        tx.track(),
+                        &self.inputs.track,
+                        "field-track",
+                        &theme,
+                        s,
+                    )))
+                    .child(div().flex_1().min_w_0().child(self.render_field(
+                        tx.disc(),
+                        &self.inputs.disc,
+                        "field-disc",
+                        &theme,
+                        s,
+                    ))),
+            )
+            .child(self.render_field(tx.comment(), &self.inputs.comment, "field-comment", &theme, s))
+    }
+
     fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let tx = self.texts();
@@ -1971,7 +3015,7 @@ impl TagTuneApp {
         let dirty = self.is_dirty(cx);
         let info = self.track.as_ref().expect("editor requires an open track");
 
-        // ---- Cover card + info (left column) ----
+        // ---- Cover card + info (middle column) ----
         let mut cover_box = div()
             .id("cover-preview")
             .w_full()
@@ -2097,7 +3141,7 @@ impl TagTuneApp {
 
         let sidebar = div()
             .id("sidebar")
-            .w(px(300. * s))
+            .w(px(280. * s))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -2106,204 +3150,9 @@ impl TagTuneApp {
             .child(cover_card)
             .child(tip_card);
 
-        // ---- Metadata lookup bar (MusicBrainz / NetEase Cloud Music) ----
-        let source = self.settings.lookup_source;
-        let is_mb = source == LookupSource::MusicBrainz;
-        let badge_label = if is_mb { "MB" } else { "NE" };
-        let (source_title, source_hint, search_label) = if is_mb {
-            (
-                tx.mb_title(),
-                tx.mb_hint(),
-                if self.lookup_pending { tx.mb_searching() } else { tx.mb_search() },
-            )
-        } else {
-            (
-                tx.ne_title(),
-                tx.ne_hint(),
-                if self.lookup_pending { tx.ne_searching() } else { tx.ne_search() },
-            )
-        };
-        let signed_in = self.netease_signed_in();
-        let mut lookup_controls = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .child(self.source_button(
-                cx,
-                "lookup-source-musicbrainz",
-                tx.source_musicbrainz(),
-                is_mb,
-                LookupSource::MusicBrainz,
-            ))
-            .child(self.source_button(
-                cx,
-                "lookup-source-netease",
-                tx.source_netease(),
-                !is_mb,
-                LookupSource::Netease,
-            ))
-            .child(div().flex_1());
-        if !is_mb {
-            let (app_id, private_key) = self.netease_credentials();
-            let credentials_ready = !app_id.is_empty() && !private_key.is_empty();
-            let account_dot = if signed_in {
-                theme.success
-            } else if credentials_ready {
-                muted
-            } else {
-                theme.danger
-            };
-            let account_label = if signed_in {
-                tx.netease_signed_in_short()
-            } else if credentials_ready {
-                tx.netease_signed_out_short()
-            } else {
-                tx.netease_credentials_short()
-            };
-            let login_label = if signed_in { tx.netease_relogin() } else { tx.netease_login() };
-            lookup_controls = lookup_controls
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(div().size(px(7.)).rounded_full().bg(account_dot))
-                        .child(
-                            Label::new(account_label)
-                                .text_size(px(12. * s))
-                                .text_color(muted),
-                        ),
-                )
-                .child(
-                    Button::new("netease-login")
-                        .small()
-                        .label(login_label)
-                        .on_click(cx.listener(|this, _, window, cx| this.start_qr_login(window, cx))),
-                );
-        }
-        let lookup_bar = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded(px(12. * s))
-            .bg(card)
-            .border_1()
-            .border_color(border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(34. * s))
-                            .h(px(34. * s))
-                            .flex_shrink_0()
-                            .rounded(px(8. * s))
-                            .bg(theme.accent)
-                            .child(
-                                Label::new(badge_label)
-                                    .text_size(px(11. * s))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.accent_foreground),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                Label::new(source_title)
-                                    .text_size(px(13. * s))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(fg),
-                            )
-                            .child(
-                                Label::new(source_hint)
-                                    .text_size(px(12. * s))
-                                    .text_color(muted)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        Button::new("lookup-search")
-                            .label(search_label)
-                            .icon(IconName::Globe)
-                            .loading(self.lookup_pending)
-                            .disabled(self.lookup_pending)
-                            .on_click(cx.listener(|this, _, window, cx| this.start_lookup(window, cx))),
-                    ),
-            )
-            .child(lookup_controls);
-
-        // ---- Tag form ----
-        let form = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded(px(12. * s))
-            .bg(card)
-            .border_1()
-            .border_color(border)
-            .child(self.render_field(tx.title(), &self.inputs.title, "field-title", &theme, s))
-            .child(self.render_field(tx.artist(), &self.inputs.artist, "field-artist", &theme, s))
-            .child(self.render_field(tx.album(), &self.inputs.album, "field-album", &theme, s))
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(div().flex_1().min_w_0().child(self.render_field(
-                        tx.album_artist(),
-                        &self.inputs.album_artist,
-                        "field-album-artist",
-                        &theme,
-                        s,
-                    )))
-                    .child(div().flex_1().min_w_0().child(self.render_field(
-                        tx.genre(),
-                        &self.inputs.genre,
-                        "field-genre",
-                        &theme,
-                        s,
-                    ))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(div().w(px(132. * s)).flex_shrink_0().child(self.render_field(
-                        tx.year(),
-                        &self.inputs.year,
-                        "field-year",
-                        &theme,
-                        s,
-                    )))
-                    .child(div().flex_1().min_w_0().child(self.render_field(
-                        tx.track(),
-                        &self.inputs.track,
-                        "field-track",
-                        &theme,
-                        s,
-                    )))
-                    .child(div().flex_1().min_w_0().child(self.render_field(
-                        tx.disc(),
-                        &self.inputs.disc,
-                        "field-disc",
-                        &theme,
-                        s,
-                    ))),
-            )
-            .child(self.render_field(tx.comment(), &self.inputs.comment, "field-comment", &theme, s));
+        let lookup_bar = self.render_lookup_bar(cx);
+        let lyrics_bar = self.render_lyrics_bar(cx);
+        let form = self.render_tag_form(cx);
 
         let dirty_chip = if dirty {
             div()
@@ -2349,14 +3198,14 @@ impl TagTuneApp {
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
             );
 
-        let tags_pane = div()
-            .id("tags-pane")
+        let tags_scroll = div()
+            .id("tags-scroll")
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .overflow_y_scroll()
             .child(
                 div()
@@ -2373,7 +3222,7 @@ impl TagTuneApp {
                     .child(
                         Button::new("open-audio")
                             .label(tx.open_audio_ellipsis())
-                            .icon(IconName::FolderOpen)
+                            .icon(music_icon())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_audio_dialog(window, cx)
                             })),
@@ -2381,7 +3230,17 @@ impl TagTuneApp {
                     .child(dirty_chip),
             )
             .child(lookup_bar)
-            .child(form)
+            .child(lyrics_bar)
+            .child(form);
+        let tags_pane = div()
+            .id("tags-pane")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(tags_scroll)
             .child(actions);
 
         div()
@@ -2389,10 +3248,405 @@ impl TagTuneApp {
             .flex()
             .flex_1()
             .min_h_0()
-            .gap_5()
-            .p_5()
+            .gap_4()
+            .p_4()
+            .child(self.render_playlist_column(cx))
             .child(sidebar)
             .child(tags_pane)
+    }
+
+    /// Leftmost column of the editor: the song list with its search box and "No cover" /
+    /// "No lyrics" filters. The list itself is a `uniform_list`, so only the rows inside the
+    /// visible viewport are built and laid out, no matter how many songs the folder contains.
+    fn render_playlist_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let tx = self.texts();
+        let s = self.settings.size.scale();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+        let card = theme.secondary;
+
+        let total = self.songs.len();
+        let shown = self.visible_songs.len();
+        let query = self.playlist_search.read(cx).value().trim().to_string();
+        let filtering = !query.is_empty() || self.filter_no_cover || self.filter_no_lyrics;
+        let count_label = if filtering {
+            tx.playlist_filtered_count(shown, total)
+        } else {
+            tx.playlist_count(total)
+        };
+        let location: SharedString = match &self.folder {
+            Some(folder) => folder.display().to_string().into(),
+            None => self
+                .songs
+                .first()
+                .map(|song| {
+                    song.path
+                        .parent()
+                        .map(|parent| parent.display().to_string())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
+                .into(),
+        };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(playlist_icon().small().text_color(muted))
+            .child(
+                Label::new(tx.playlist_title())
+                    .text_size(px(13. * s))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("open-folder-playlist")
+                    .small()
+                    .icon(IconName::FolderOpen)
+                    .tooltip(tx.open_folder_tooltip())
+                    .accessibility_label(tx.open_folder())
+                    .loading(self.folder_loading)
+                    .disabled(self.folder_loading)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_folder_dialog(window, cx)
+                    })),
+            );
+
+        let mut column = div()
+            .id("playlist-column")
+            .w(px(244. * s))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(12. * s))
+            .bg(card)
+            .border_1()
+            .border_color(border)
+            .child(header);
+
+        if self.songs.is_empty() {
+            return column.child(
+                div()
+                    .id("playlist-empty")
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
+                    .px_2()
+                    .child(
+                        Label::new(tx.playlist_empty())
+                            .text_size(px(12. * s))
+                            .text_color(muted)
+                            .text_center(),
+                    ),
+            );
+        }
+
+        // ---- Search box + clear button ----
+        let mut search_row = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.playlist_search)
+                        .id("playlist-search")
+                        .aria_label(tx.playlist_search_label())
+                        .small()
+                        .h(px(36. * s))
+                        .py(px(6. * s))
+                        .w_full(),
+                ),
+            );
+        if !query.is_empty() {
+            search_row = search_row.child(
+                Button::new("playlist-search-clear")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip(tx.playlist_clear_search())
+                    .accessibility_label(tx.playlist_clear_search())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_playlist_search(window, cx)
+                    })),
+            );
+        }
+
+        // ---- "No cover" / "No lyrics" filter toggles (independent, combined with AND) ----
+        let cover_button = if self.filter_no_cover {
+            Button::new("filter-no-cover").primary()
+        } else {
+            Button::new("filter-no-cover")
+        };
+        let cover_button = cover_button
+            .small()
+            .w_full()
+            .label(tx.filter_no_cover())
+            .tooltip(tx.filter_no_cover_tooltip())
+            .accessibility_label(tx.filter_no_cover())
+            .on_click(cx.listener(|this, _, _window, cx| this.toggle_no_cover_filter(cx)));
+        let lyrics_button = if self.filter_no_lyrics {
+            Button::new("filter-no-lyrics").primary()
+        } else {
+            Button::new("filter-no-lyrics")
+        };
+        let lyrics_button = lyrics_button
+            .small()
+            .w_full()
+            .label(tx.filter_no_lyrics())
+            .tooltip(tx.filter_no_lyrics_tooltip())
+            .accessibility_label(tx.filter_no_lyrics())
+            .on_click(cx.listener(|this, _, _window, cx| this.toggle_no_lyrics_filter(cx)));
+        let filters = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(div().flex_1().min_w_0().child(cover_button))
+            .child(div().flex_1().min_w_0().child(lyrics_button));
+
+        column = column
+            .child(
+                Label::new(SharedString::from(count_label))
+                    .text_size(px(11.5 * s))
+                    .text_color(muted)
+                    .truncate(),
+            )
+            .child(
+                Label::new(location)
+                    .text_size(px(11.5 * s))
+                    .text_color(muted)
+                    .truncate(),
+            )
+            .child(search_row)
+            .child(filters)
+            .child(div().w_full().h(px(1.)).bg(border));
+
+        if shown == 0 {
+            return column.child(
+                div()
+                    .id("playlist-no-results")
+                    .role(Role::Status)
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
+                    .px_2()
+                    .child(
+                        Label::new(tx.playlist_no_results())
+                            .text_size(px(12. * s))
+                            .text_color(muted)
+                            .text_center(),
+                    ),
+            );
+        }
+
+        let list = uniform_list(
+            "song-list",
+            shown,
+            cx.processor(|this: &mut Self, range: Range<usize>, window, cx| {
+                this.render_song_list_range(range, window, cx)
+            }),
+        )
+        .flex_1()
+        .size_full()
+        .with_sizing_behavior(ListSizingBehavior::Auto)
+        .track_scroll(&self.playlist_scroll);
+
+        column.child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(list)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .bottom_0()
+                        .w(Scrollbar::width())
+                        .child(
+                            Scrollbar::vertical(&self.playlist_scroll)
+                                .viewport_from_layout()
+                                .max_fps(60),
+                        ),
+                ),
+        )
+    }
+
+    /// Pill labels shown at the end of a song row for the metadata it lacks: embedded cover
+    /// art and a sibling lyric file.
+    fn song_missing_tags(&self, song: &SongEntry) -> Vec<&'static str> {
+        let tx = self.texts();
+        let mut tags = Vec::new();
+        if !song.has_cover {
+            tags.push(tx.filter_no_cover());
+        }
+        if !song.has_lyrics {
+            tags.push(tx.filter_no_lyrics());
+        }
+        tags
+    }
+
+    /// Small capsule-shaped tag using the active theme's primary color: a tinted primary
+    /// background with primary text. On the selected (primary-filled) row it switches to the
+    /// primary foreground color so the pill stays readable.
+    fn render_song_tag(
+        &self,
+        label: &'static str,
+        selected: bool,
+        theme: &Theme,
+        id: SharedString,
+    ) -> impl IntoElement {
+        let s = self.settings.size.scale();
+        let (bg, fg) = if selected {
+            (theme.primary_foreground.opacity(0.2), theme.primary_foreground)
+        } else {
+            (theme.primary.opacity(0.14), theme.primary)
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(16. * s))
+            .px(px(6. * s))
+            .rounded_full()
+            .bg(bg)
+            .flex_shrink_0()
+            .child(
+                Label::new(label)
+                    .id(id)
+                    .text_size(px(9.5 * s))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg),
+            )
+    }
+
+    /// Builds only the song rows in `range` (indices into `visible_songs`) for the virtualized
+    /// list. Each row has the uniform height the list measured, so scrolling stays smooth even
+    /// for folders with thousands of songs.
+    fn render_song_list_range(
+        &mut self,
+        range: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let s = self.settings.size.scale();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let row_height = px(50. * s);
+
+        range
+            .filter_map(|visible_index| {
+                let song_index = *self.visible_songs.get(visible_index)?;
+                let song = self.songs.get(song_index)?;
+                let selected = self.current_song == Some(song_index);
+                let title_color = if selected { theme.primary_foreground } else { fg };
+                let sub_color = if selected {
+                    theme.primary_foreground.opacity(0.75)
+                } else {
+                    muted
+                };
+                let mut content = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div().w(px(22. * s)).flex_shrink_0().flex().justify_end().child(
+                            Label::new(SharedString::from((song_index + 1).to_string()))
+                                .id(SharedString::from(format!("song-{song_index}-number")))
+                                .text_size(px(11.5 * s))
+                                .text_color(sub_color),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap_0p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Label::new(SharedString::from(song.title.clone()))
+                                    .id(SharedString::from(format!("song-{song_index}-title")))
+                                    .text_size(px(13. * s))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(title_color)
+                                    .truncate(),
+                            )
+                            .child(
+                                Label::new(SharedString::from(song.subtitle().to_string()))
+                                    .id(SharedString::from(format!("song-{song_index}-subtitle")))
+                                    .text_size(px(11.5 * s))
+                                    .text_color(sub_color)
+                                    .truncate(),
+                            ),
+                    );
+                let missing_tags = self.song_missing_tags(song);
+                if !missing_tags.is_empty() {
+                    content = content.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .justify_center()
+                            .gap(px(2. * s))
+                            .flex_shrink_0()
+                            .children(missing_tags.into_iter().enumerate().map(
+                                |(tag_index, label)| {
+                                    self.render_song_tag(
+                                        label,
+                                        selected,
+                                        &theme,
+                                        SharedString::from(format!(
+                                            "song-{song_index}-tag-{tag_index}"
+                                        )),
+                                    )
+                                },
+                            )),
+                    );
+                }
+                let button = Button::new(SharedString::from(format!("song-{song_index}")))
+                    .w_full()
+                    .h_full()
+                    .accessibility_label(song.title.clone());
+                let button = if selected { button.primary() } else { button.ghost() };
+                Some(
+                    div()
+                        .h(row_height)
+                        .w_full()
+                        .pr(px(6. * s))
+                        .child(
+                            button
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_song(song_index, window, cx)
+                                }))
+                                .child(content),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect()
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2463,6 +3717,23 @@ impl TagTuneApp {
         button.on_click(cx.listener(move |this, _, _window, cx| this.set_lookup_source(source, cx)))
     }
 
+    /// Small segmented-control button used to switch the lyric lookup source.
+    fn lyrics_source_button(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        label: &'static str,
+        selected: bool,
+        source: LyricSource,
+    ) -> Button {
+        let button = Button::new(id)
+            .small()
+            .label(label)
+            .disabled(self.lyrics_pending);
+        let button = if selected { button.primary() } else { button };
+        button.on_click(cx.listener(move |this, _, _window, cx| this.set_lyrics_source(source, cx)))
+    }
+
     fn render_settings_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let tx = self.texts();
@@ -2471,21 +3742,17 @@ impl TagTuneApp {
         let muted = theme.muted_foreground;
         let border = theme.border;
 
-        let section = |title: &'static str, desc: &'static str, row: Div| {
+        let section = |title: &'static str, id: &'static str, row: Div| {
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
                 .child(
                     Label::new(title)
+                        .id(id)
                         .text_size(px(13. * s))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg),
-                )
-                .child(
-                    Label::new(desc)
-                        .text_size(px(12. * s))
-                        .text_color(muted),
                 )
                 .child(row)
         };
@@ -2627,15 +3894,15 @@ impl TagTuneApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scrollbar()
-            .child(section(tx.settings_size(), tx.settings_size_desc(), size_row))
+            .child(section(tx.settings_size(), "settings-section-size", size_row))
             .child(div().w_full().h(px(1.)).bg(border))
-            .child(section(tx.settings_language(), tx.settings_language_desc(), language_row))
+            .child(section(tx.settings_language(), "settings-section-language", language_row))
             .child(div().w_full().h(px(1.)).bg(border))
-            .child(section(tx.settings_appearance(), tx.settings_appearance_desc(), appearance_row))
+            .child(section(tx.settings_appearance(), "settings-section-appearance", appearance_row))
             .child(div().w_full().h(px(1.)).bg(border))
-            .child(section(tx.settings_theme(), tx.settings_theme_desc(), theme_rows))
+            .child(section(tx.settings_theme(), "settings-section-theme", theme_rows))
             .child(div().w_full().h(px(1.)).bg(border))
-            .child(section(tx.settings_netease(), tx.settings_netease_desc(), account_row));
+            .child(section(tx.settings_netease(), "settings-section-netease", account_row));
 
         let card = div()
             .id("settings-dialog")
@@ -2758,6 +4025,7 @@ impl TagTuneApp {
                 } else {
                     thumb_box = thumb_box.child(
                         Label::new("♪")
+                            .id(SharedString::from(format!("candidate-{index}-thumb")))
                             .text_size(px(18. * s))
                             .text_color(muted),
                     );
@@ -2772,6 +4040,7 @@ impl TagTuneApp {
                     .min_w_0()
                     .child(
                         Label::new(title_line.clone())
+                            .id(SharedString::from(format!("candidate-{index}-title")))
                             .text_size(px(13. * s))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(fg)
@@ -2780,6 +4049,7 @@ impl TagTuneApp {
                 if let Some(meta_line) = meta_line {
                     content = content.child(
                         Label::new(meta_line)
+                            .id(SharedString::from(format!("candidate-{index}-meta")))
                             .text_size(px(11.5 * s))
                             .text_color(muted)
                             .truncate(),
@@ -2965,6 +4235,328 @@ impl TagTuneApp {
             .child(card)
     }
 
+    fn format_lyric_duration(secs: Option<f64>) -> Option<String> {
+        let secs = secs.filter(|value| *value > 0.0)?.round() as u64;
+        Some(format!("{}:{:02}", secs / 60, secs % 60))
+    }
+
+    fn render_lyrics_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let tx = self.texts();
+        let s = self.settings.size.scale();
+        let fg = theme.foreground;
+        let muted = theme.muted_foreground;
+        let border = theme.border;
+
+        let mut rows = Vec::new();
+        if let Some(popup) = self.lyrics_popup.as_ref() {
+            for (index, candidate) in popup.candidates.iter().enumerate() {
+                let title_line: SharedString = if candidate.artist.is_empty() {
+                    candidate.title.clone().into()
+                } else {
+                    format!("{} — {}", candidate.title, candidate.artist).into()
+                };
+                let mut meta_parts: Vec<String> = Vec::new();
+                if !candidate.album.is_empty() {
+                    meta_parts.push(candidate.album.clone());
+                }
+                if let Some(duration) = Self::format_lyric_duration(candidate.duration_secs) {
+                    meta_parts.push(duration);
+                }
+                let meta_line: Option<SharedString> = if meta_parts.is_empty() {
+                    None
+                } else {
+                    Some(meta_parts.join(" · ").into())
+                };
+                let matched = popup.matches.get(index).copied().unwrap_or_default();
+                let (badge_label, badge_color) = if candidate.instrumental {
+                    (tx.lyrics_instrumental_badge(), muted)
+                } else if candidate.has_synced_lyrics() {
+                    (tx.lyrics_synced_badge(), theme.primary)
+                } else if candidate.has_lyrics() {
+                    (tx.lyrics_plain_badge(), muted)
+                } else {
+                    (tx.lyrics_no_lyrics_badge(), muted)
+                };
+                let badge = div()
+                    .flex_shrink_0()
+                    .px(px(7. * s))
+                    .py(px(2. * s))
+                    .rounded_full()
+                    .bg(theme.muted)
+                    .child(
+                        Label::new(badge_label)
+                            .id(SharedString::from(format!("lyric-badge-{index}")))
+                            .text_size(px(10. * s))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(badge_color),
+                    );
+
+                let mut info = div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_0p5()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        Label::new(title_line.clone())
+                            .id(SharedString::from(format!("lyric-title-{index}")))
+                            .text_size(px(13. * s))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg)
+                            .truncate(),
+                    );
+                if let Some(meta_line) = meta_line {
+                    info = info.child(
+                        Label::new(meta_line)
+                            .id(SharedString::from(format!("lyric-meta-{index}")))
+                            .text_size(px(11.5 * s))
+                            .text_color(muted)
+                            .truncate(),
+                    );
+                }
+                if matched.score() > 0 {
+                    let mut match_tags = div().flex().items_center().gap_1p5().flex_wrap();
+                    if matched.album {
+                        match_tags = match_tags.child(
+                            div()
+                                .px(px(6. * s))
+                                .py(px(1. * s))
+                                .rounded_full()
+                                .bg(theme.primary.opacity(0.18))
+                                .child(
+                                    Label::new(tx.lyrics_match_album())
+                                        .id(SharedString::from(format!("lyric-match-album-{index}")))
+                                        .text_size(px(9.5 * s))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.primary),
+                                ),
+                        );
+                    }
+                    if matched.duration {
+                        match_tags = match_tags.child(
+                            div()
+                                .px(px(6. * s))
+                                .py(px(1. * s))
+                                .rounded_full()
+                                .bg(theme.primary.opacity(0.18))
+                                .child(
+                                    Label::new(tx.lyrics_match_duration())
+                                        .id(SharedString::from(format!(
+                                            "lyric-match-duration-{index}"
+                                        )))
+                                        .text_size(px(9.5 * s))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.primary),
+                                ),
+                        );
+                    }
+                    info = info.child(match_tags);
+                }
+
+                let previewing = popup.preview == Some(index);
+                let has_lyrics = candidate.has_lyrics();
+                let preview_button = if has_lyrics {
+                    Some(
+                        Button::new(SharedString::from(format!("lyric-preview-{index}")))
+                            .small()
+                            .label(if previewing {
+                                tx.lyrics_hide_preview()
+                            } else {
+                                tx.lyrics_preview()
+                            })
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.toggle_lyric_preview(index, cx)
+                            })),
+                    )
+                } else {
+                    None
+                };
+                let download_button = Button::new(SharedString::from(format!(
+                    "lyric-download-{index}"
+                )))
+                .small()
+                .primary()
+                .label(tx.lyrics_download())
+                .disabled(!has_lyrics)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.download_lyric_candidate(index, cx)
+                }));
+
+                let (row_bg, row_border) = if matched.is_full() {
+                    (theme.primary.opacity(0.14), theme.primary)
+                } else if matched.score() > 0 {
+                    (theme.primary.opacity(0.06), theme.primary.opacity(0.5))
+                } else {
+                    (theme.secondary, border)
+                };
+                let mut row = div()
+                    .id(SharedString::from(format!("lyric-candidate-{index}")))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .w_full()
+                    .p_3()
+                    .rounded(px(10. * s))
+                    .bg(row_bg)
+                    .border_1()
+                    .border_color(row_border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .min_w_0()
+                            .child(info)
+                            .child(badge)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .children(preview_button)
+                                    .child(download_button),
+                            ),
+                    );
+                if previewing
+                    && let Some(lyrics) = candidate.lyrics()
+                {
+                    let preview_box = div()
+                        .id(SharedString::from(format!("lyric-preview-text-{index}")))
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .w_full()
+                        .max_h(px(220. * s))
+                        .overflow_y_scrollbar()
+                        .p_3()
+                        .pr(px(18. * s))
+                        .rounded(px(8. * s))
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(border)
+                        .child(
+                            Label::new(tx.lyrics_preview_label())
+                                .id(SharedString::from(format!("lyric-preview-title-{index}")))
+                                .text_size(px(11. * s))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted),
+                        )
+                        .children(lyrics.lines().enumerate().map(|(line_index, line)| {
+                            let text = if line.trim().is_empty() {
+                                " ".to_string()
+                            } else {
+                                line.to_string()
+                            };
+                            Label::new(SharedString::from(text))
+                                .id(SharedString::from(format!(
+                                    "lyric-preview-line-{index}-{line_index}"
+                                )))
+                                .text_size(px(12. * s))
+                                .text_color(fg)
+                        }));
+                    row = row.child(preview_box);
+                }
+                rows.push(row);
+            }
+        }
+
+        let source_label = match self.lyrics_popup.as_ref().map(|popup| popup.source) {
+            Some(LyricSource::Netease) => tx.lyrics_source_netease(),
+            _ => tx.lyrics_source_lrclib(),
+        };
+        let source_badge = div()
+            .px(px(7. * s))
+            .py(px(2. * s))
+            .rounded_full()
+            .bg(theme.primary.opacity(0.16))
+            .child(
+                Label::new(source_label)
+                    .id("lyric-source-badge")
+                    .text_size(px(10. * s))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.primary),
+            );
+
+        let list = div()
+            .id("lyric-list")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .max_h(px(520. * s))
+            .overflow_y_scrollbar()
+            .children(rows);
+
+        let card = div()
+            .id("lyric-dialog")
+            .w(px(680. * s))
+            .max_h(relative(0.9))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded(px(14. * s))
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .border_1()
+            .border_color(border)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(IconName::Globe).small().text_color(muted))
+                    .child(
+                        Label::new(tx.lyrics_popup_title())
+                            .text_size(px(16. * s))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg),
+                    )
+                    .child(source_badge)
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("lyric-x")
+                            .small()
+                            .icon(IconName::Close)
+                            .accessibility_label(tx.lyrics_close())
+                            .on_click(cx.listener(|this, _, _window, cx| this.close_lyrics_popup(cx))),
+                    ),
+            )
+            .child(
+                Label::new(tx.lyrics_popup_hint())
+                    .text_size(px(12. * s))
+                    .text_color(muted),
+            )
+            .child(list)
+            .child(
+                div().flex().justify_end().child(
+                    Button::new("lyric-cancel")
+                        .label(tx.lyrics_cancel())
+                        .on_click(cx.listener(|this, _, _window, cx| this.close_lyrics_popup(cx))),
+                ),
+            );
+
+        div()
+            .id("lyrics-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.overlay)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close_lyrics_popup(cx)))
+            .child(card)
+    }
+
     /// Renders `url` as a crisp QR code made of square modules (with a white quiet zone).
     fn render_qr_matrix(&self, url: &str, s: f32) -> Div {
         let Ok(code) = QrCode::new(url.as_bytes()) else {
@@ -3141,6 +4733,15 @@ impl TagTuneApp {
 
 impl Render for TagTuneApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep the song list in sync with the search box even if the input's Change event was
+        // coalesced: whenever the trimmed query differs from the one last applied, re-filter
+        // before building the frame.
+        let query = self.playlist_search.read(cx).value().trim().to_lowercase();
+        if query != self.applied_search_query {
+            self.refilter_songs(cx);
+            self.playlist_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+
         let theme = cx.theme().clone();
         let body = if self.track.is_some() {
             self.render_editor(cx).into_any_element()
@@ -3166,6 +4767,9 @@ impl Render for TagTuneApp {
         }
         if self.candidates.is_some() {
             root = root.child(self.render_candidates_overlay(cx));
+        }
+        if self.lyrics_popup.is_some() {
+            root = root.child(self.render_lyrics_overlay(cx));
         }
         if self.qr_login.is_some() {
             root = root.child(self.render_qr_overlay(cx));
@@ -3210,6 +4814,38 @@ mod tests {
             if let Some(dir) = self.path.parent() {
                 let _ = fs::remove_dir_all(dir);
             }
+        }
+    }
+
+    /// Temporary folder tree for folder/playlist tests.
+    struct TempFolder {
+        path: PathBuf,
+    }
+
+    impl TempFolder {
+        fn new() -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("tag-tune-folder-{}-{id}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn add_fixture(&self, fixture: &str, relative: &str) -> PathBuf {
+            let dest = self.path.join(relative);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join(fixture);
+            fs::copy(src, &dest).unwrap();
+            dest
+        }
+    }
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 
@@ -3286,6 +4922,26 @@ mod tests {
     #[test]
     fn demo_state_is_dirty_free_and_renders_test() {
         run_gpui_test(demo_state_is_dirty_free_and_renders);
+    }
+
+    #[test]
+    fn folder_playlist_lists_songs_and_click_switches_test() {
+        run_gpui_test(folder_playlist_lists_songs_and_click_switches);
+    }
+
+    #[test]
+    fn dropping_files_or_folders_builds_the_song_list_test() {
+        run_gpui_test(dropping_files_or_folders_builds_the_song_list);
+    }
+
+    #[test]
+    fn playlist_search_and_filters_narrow_the_song_list_test() {
+        run_gpui_test(playlist_search_and_filters_narrow_the_song_list);
+    }
+
+    #[test]
+    fn playlist_virtualizes_large_song_lists_test() {
+        run_gpui_test(playlist_virtualizes_large_song_lists);
     }
 
     fn open_test_window(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<TagTuneApp>) {
@@ -3570,6 +5226,416 @@ mod tests {
         .unwrap();
     }
 
+    fn folder_playlist_lists_songs_and_click_switches(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let folder = TempFolder::new();
+        let first_path = folder.add_fixture("sample.flac", "01 - First.flac");
+        let second_path = folder.add_fixture("sample.mp3", "Disc 2/02 - Second.mp3");
+        fs::write(folder.path.join("notes.txt"), "not audio").unwrap();
+        let expected_first = tags::load(&first_path).unwrap().fields;
+        let expected_second = tags::load(&second_path).unwrap().fields;
+        let (window, view) = open_test_window(cx);
+
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| app.open_folder(&folder.path, window, cx));
+            // Scanning happens on the background executor; the UI keeps rendering meanwhile.
+            view.read_with(cx, |app, _| {
+                assert!(app.folder_loading);
+                assert!(app.status.as_ref().unwrap().text.contains("Scanning folder"));
+            });
+            window.render_frame(cx);
+            assert!(window.find("open-folder-empty").bounds().size.width > px(0.));
+        })
+        .unwrap();
+
+        cx.run_until_parked();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            view.read_with(cx, |app, cx| {
+                assert!(!app.folder_loading);
+                assert_eq!(app.folder.as_deref(), Some(folder.path.as_path()));
+                let names: Vec<&str> = app.songs.iter().map(|song| song.file_name.as_str()).collect();
+                assert_eq!(names, vec!["01 - First.flac", "02 - Second.mp3"]);
+                assert_eq!(app.current_song, Some(0));
+                assert_eq!(app.fields(cx), expected_first);
+                let status = app.status.as_ref().unwrap();
+                assert_eq!(status.kind, StatusKind::Info);
+                assert!(status.text.contains("Loaded 2 songs from"), "{}", status.text);
+            });
+            window.render_frame(cx);
+            assert!(window.find("open-folder-playlist").bounds().size.width > px(0.));
+            assert!(window.find("song-0").bounds().size.width > px(0.));
+            assert!(window.find("song-1").bounds().size.width > px(0.));
+            assert!(window.find("open-audio").bounds().size.width > px(0.));
+            assert!(window.find("playlist-search").bounds().size.width > px(0.));
+            assert!(window.find("filter-no-cover").bounds().size.width > px(0.));
+            assert!(window.find("filter-no-lyrics").bounds().size.width > px(0.));
+            // The song list is its own leftmost column: list < cover card < tag form.
+            let list_x = window.find("open-folder-playlist").bounds().origin.x;
+            let cover_x = window.find("change-cover").bounds().origin.x;
+            let form_x = window.find("field-title").bounds().origin.x;
+            assert!(list_x < cover_x, "song list must be left of the cover card");
+            assert!(cover_x < form_x, "cover card must be left of the tag form");
+
+            // Clicking the second row loads that song into the editor.
+            window.click("song-1", cx);
+            view.read_with(cx, |app, cx| {
+                assert_eq!(app.current_song, Some(1));
+                assert_eq!(app.fields(cx), expected_second);
+                assert_eq!(
+                    app.track.as_ref().map(|info| info.path.as_path()),
+                    Some(second_path.as_path())
+                );
+                assert_eq!(app.status.as_ref().unwrap().kind, StatusKind::Info);
+            });
+
+            // Saving refreshes the row's title/artist shown in the song list.
+            view.update(cx, |app, cx| {
+                app.inputs.title.update(cx, |state, cx| state.set_value("Renamed Row", window, cx));
+                app.inputs.artist.update(cx, |state, cx| state.set_value("Row Artist", window, cx));
+                app.save(window, cx);
+                assert!(!app.is_dirty(cx));
+                assert_eq!(app.songs[1].title, "Renamed Row");
+                assert_eq!(app.songs[1].subtitle(), "Row Artist");
+                assert_eq!(app.songs[0].title, expected_first.title);
+            });
+
+            // Clicking the active row again keeps the current track.
+            window.render_frame(cx);
+            window.click("song-0", cx);
+            view.read_with(cx, |app, cx| {
+                assert_eq!(app.current_song, Some(0));
+                assert_eq!(app.fields(cx), expected_first);
+            });
+        })
+        .unwrap();
+    }
+
+    fn dropping_files_or_folders_builds_the_song_list(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let folder = TempFolder::new();
+        let first_path = folder.add_fixture("sample.flac", "b - Second.flac");
+        let second_path = folder.add_fixture("sample.mp3", "a - First.mp3");
+        fs::write(folder.path.join("notes.txt"), "not audio").unwrap();
+        let empty_folder = TempFolder::new();
+        let (window, view) = open_test_window(cx);
+
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| {
+                // Dropping a folder scans it recursively and lists songs in natural order.
+                app.open_dropped(&[folder.path.clone()], window, cx);
+                assert!(app.folder_loading);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert!(!app.folder_loading);
+            let names: Vec<&str> = app.songs.iter().map(|song| song.file_name.as_str()).collect();
+            assert_eq!(names, vec!["a - First.mp3", "b - Second.flac"]);
+            assert_eq!(app.current_song, Some(0));
+            assert_eq!(app.status.as_ref().unwrap().kind, StatusKind::Info);
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| {
+                // Several dropped audio files become a list of those files, in drop order.
+                app.open_dropped(&[first_path.clone(), second_path.clone()], window, cx);
+                assert_eq!(app.folder, None);
+                assert_eq!(app.songs.len(), 2);
+                assert_eq!(app.songs[0].path, first_path);
+                assert_eq!(app.songs[1].path, second_path);
+                assert_eq!(app.current_song, Some(0));
+                assert_eq!(app.status.as_ref().unwrap().kind, StatusKind::Info);
+
+                // A single dropped file keeps the list to that one file.
+                app.open_dropped(&[second_path.clone()], window, cx);
+                assert_eq!(app.songs.len(), 1);
+                assert_eq!(app.current_song, Some(0));
+                // `sample.mp3` has no title tag, so the row falls back to the file stem.
+                assert_eq!(app.songs[0].title, "a - First");
+                assert_eq!(app.songs[0].file_name, "a - First.mp3");
+
+                // A folder without supported audio reports an error and keeps the current list.
+                app.open_dropped(&[empty_folder.path.clone()], window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert!(!app.folder_loading);
+            assert_eq!(app.songs.len(), 1);
+            assert_eq!(app.current_song, Some(0));
+            let status = app.status.as_ref().unwrap();
+            assert_eq!(status.kind, StatusKind::Error);
+            assert!(status.text.contains("No supported audio files"), "{}", status.text);
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| {
+                // A path that is neither a folder nor an audio file is still rejected.
+                app.open_dropped(&[folder.path.join("notes.txt")], window, cx);
+                assert_eq!(app.status.as_ref().unwrap().kind, StatusKind::Error);
+                // A missing folder reports "Folder not found".
+                app.open_folder(&folder.path.join("missing"), window, cx);
+                let status = app.status.as_ref().unwrap();
+                assert_eq!(status.kind, StatusKind::Error);
+                assert!(status.text.contains("Folder not found"), "{}", status.text);
+            });
+        })
+        .unwrap();
+    }
+
+    fn playlist_search_and_filters_narrow_the_song_list(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let folder = TempFolder::new();
+        let alpha = folder.add_fixture("sample.flac", "01 Alpha.flac");
+        let beta = folder.add_fixture("sample.mp3", "02 Beta.mp3");
+        let _gamma = folder.add_fixture("empty.flac", "03 Gamma.flac");
+        let _delta = folder.add_fixture("sample.ogg", "04 Delta.ogg");
+        // Embed a cover in Beta so at least one song has cover art and one (Gamma) does not.
+        let cover = CoverArt::from_file(&logo_path()).unwrap();
+        let beta_fields = tags::load(&beta).unwrap().fields;
+        tags::write(&beta, &beta_fields, &CoverChange::Replace(cover)).unwrap();
+        // Lyric files: same-level siblings with the same stem; extension matching is
+        // case-insensitive. Alpha intentionally has no lyric file.
+        fs::write(folder.path.join("02 Beta.LRC"), "[00:00]la").unwrap();
+        fs::write(folder.path.join("03 Gamma.lrc"), "[00:00]la").unwrap();
+        fs::write(folder.path.join("04 Delta.txt"), "la").unwrap();
+        let alpha_fields = tags::load(&alpha).unwrap().fields;
+        let (window, view) = open_test_window(cx);
+
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| app.open_folder(&folder.path, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Flags come from the files: embedded cover art and sibling lyric files only.
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert!(!app.folder_loading);
+            let names: Vec<&str> = app.songs.iter().map(|song| song.file_name.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["01 Alpha.flac", "02 Beta.mp3", "03 Gamma.flac", "04 Delta.ogg"]
+            );
+            assert!(app.songs[0].lyrics_path.is_none());
+            assert!(!app.songs[0].has_lyrics);
+            assert!(app.songs[1].has_cover, "cover embedded into Beta");
+            assert!(app.songs[1].has_lyrics);
+            assert!(!app.songs[2].has_cover, "empty.flac has no embedded cover");
+            assert!(app.songs[2].has_lyrics);
+            assert!(app.songs[3].has_lyrics);
+            assert_eq!(app.visible_songs, vec![0, 1, 2, 3]);
+
+            // Song rows mark missing metadata with pill tags: Alpha lacks lyrics, Beta has
+            // both, Gamma lacks an embedded cover.
+            assert!(app.song_missing_tags(&app.songs[0]).contains(&"No lyrics"));
+            assert!(app.song_missing_tags(&app.songs[1]).is_empty());
+            assert_eq!(app.song_missing_tags(&app.songs[2]), vec!["No cover"]);
+            assert!(!app.song_missing_tags(&app.songs[3]).contains(&"No lyrics"));
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("playlist-search").bounds().size.width > px(0.));
+            assert!(window.find("filter-no-cover").bounds().size.width > px(0.));
+            assert!(window.find("filter-no-lyrics").bounds().size.width > px(0.));
+            assert!(window.try_find("playlist-search-clear").is_none());
+
+            // Typing in the search box filters by title, artist or file name (case-insensitive).
+            window.click("playlist-search", cx);
+            window.input("beta", cx);
+            assert_eq!(
+                view.read_with(cx, |app, cx| app.playlist_search.read(cx).value().to_string()),
+                "beta"
+            );
+            view.read_with(cx, |app, cx| {
+                assert_eq!(app.visible_songs, vec![1]);
+                // Filtering never changes which track is open in the editor.
+                assert_eq!(app.current_song, Some(0));
+                assert_eq!(app.fields(cx), alpha_fields);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("song-1").is_some());
+            assert!(window.try_find("song-0").is_none());
+            assert!(window.find("playlist-search-clear").bounds().size.width > px(0.));
+
+            // The clear button empties the query and restores every row.
+            window.click("playlist-search-clear", cx);
+            view.read_with(cx, |app, _| {
+                assert_eq!(app.visible_songs, vec![0, 1, 2, 3]);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("playlist-search-clear").is_none());
+
+            view.update(cx, |app, cx| {
+                // Surrounding whitespace and case do not matter.
+                app.set_playlist_search("  BETA ", window, cx);
+                assert_eq!(app.visible_songs, vec![1]);
+                // File-name matches: both FLAC files.
+                app.set_playlist_search("flac", window, cx);
+                assert_eq!(app.visible_songs, vec![0, 2]);
+                // No match shows the empty-result message instead of rows.
+                app.set_playlist_search("zzz-no-such-song", window, cx);
+                assert!(app.visible_songs.is_empty());
+            });
+            window.render_frame(cx);
+            // The empty-result message replaces the rows (no song row is registered).
+            assert!(window.try_find("song-0").is_none());
+            assert!(window.try_find("song-1").is_none());
+            assert!(window.try_find("song-2").is_none());
+            assert!(window.try_find("song-3").is_none());
+
+            view.update(cx, |app, cx| app.set_playlist_search("", window, cx));
+
+            // "No cover": only songs without embedded cover art.
+            window.render_frame(cx);
+            window.click("filter-no-cover", cx);
+            view.read_with(cx, |app, _| {
+                assert!(app.filter_no_cover);
+                let expected: Vec<usize> = app
+                    .songs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, song)| !song.has_cover)
+                    .map(|(index, _)| index)
+                    .collect();
+                assert!(expected.contains(&2));
+                assert!(!expected.contains(&1));
+                assert!(expected.len() < app.songs.len());
+                assert_eq!(app.visible_songs, expected);
+            });
+
+            // "No lyrics" combines with "No cover" (AND).
+            window.click("filter-no-lyrics", cx);
+            view.read_with(cx, |app, _| {
+                assert!(app.filter_no_cover && app.filter_no_lyrics);
+                let expected: Vec<usize> = app
+                    .songs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, song)| !song.has_cover && !song.has_lyrics)
+                    .map(|(index, _)| index)
+                    .collect();
+                assert_eq!(app.visible_songs, expected);
+            });
+            // Turning "No cover" off leaves only the songs without lyric files (Alpha).
+            window.click("filter-no-cover", cx);
+            view.read_with(cx, |app, _| {
+                assert!(!app.filter_no_cover && app.filter_no_lyrics);
+                assert_eq!(app.visible_songs, vec![0]);
+            });
+            // Search text and the active filter intersect.
+            view.update(cx, |app, cx| app.set_playlist_search("alpha", window, cx));
+            view.read_with(cx, |app, _| assert_eq!(app.visible_songs, vec![0]));
+            view.update(cx, |app, cx| app.set_playlist_search("beta", window, cx));
+            view.read_with(cx, |app, _| assert!(app.visible_songs.is_empty()));
+
+            // Clear everything again.
+            view.update(cx, |app, cx| {
+                app.set_playlist_search("", window, cx);
+                app.toggle_no_lyrics_filter(cx);
+            });
+            view.read_with(cx, |app, _| {
+                assert!(!app.filter_no_cover && !app.filter_no_lyrics);
+                assert_eq!(app.visible_songs, vec![0, 1, 2, 3]);
+            });
+
+            // Open Gamma (no cover), switch on "No cover", then embed a cover and save:
+            // the row leaves the filtered list as soon as the file on disk has cover art.
+            window.render_frame(cx);
+            window.click("song-2", cx);
+            view.update(cx, |app, cx| {
+                assert_eq!(app.current_song, Some(2));
+                app.toggle_no_cover_filter(cx);
+                assert!(app.visible_songs.contains(&2));
+                app.pick_cover(&logo_path(), cx);
+                app.save(window, cx);
+                assert!(app.songs[2].has_cover);
+                assert!(!app.visible_songs.contains(&2), "saved cover hides the row");
+                let expected: Vec<usize> = app
+                    .songs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, song)| !song.has_cover)
+                    .map(|(index, _)| index)
+                    .collect();
+                assert_eq!(app.visible_songs, expected);
+
+                // Removing the cover and saving brings the row back into the "No cover" list.
+                app.remove_cover(cx);
+                app.save(window, cx);
+                assert!(!app.songs[2].has_cover);
+                assert!(app.visible_songs.contains(&2));
+                // The missing-cover tag returns as soon as the saved file has no cover.
+                assert_eq!(app.song_missing_tags(&app.songs[2]), vec!["No cover"]);
+
+                // Tag labels follow the interface language.
+                app.set_language(LanguagePreference::Zh, window, cx);
+                assert_eq!(app.song_missing_tags(&app.songs[2]), vec!["无封面"]);
+                assert!(app.song_missing_tags(&app.songs[0]).contains(&"无歌词"));
+                assert!(app.song_missing_tags(&app.songs[1]).is_empty());
+            });
+            // Render the localized pills once to verify the tags build inside the virtual rows.
+            window.render_frame(cx);
+            assert!(window.try_find("song-2").is_some());
+        })
+        .unwrap();
+    }
+
+    fn playlist_virtualizes_large_song_lists(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, view) = open_test_window(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.install_track(demo_track(), window, cx);
+                app.folder = Some(PathBuf::from("Music"));
+                app.songs = (0..5000)
+                    .map(|index| {
+                        SongEntry::with_fields(
+                            PathBuf::from(format!("Music/{index:04}.flac")),
+                            &format!("Song {index}"),
+                            "Artist",
+                        )
+                    })
+                    .collect();
+                app.current_song = Some(0);
+                app.refilter_songs(cx);
+                app.playlist_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |app, _| assert_eq!(app.visible_songs.len(), 5000));
+
+            // Only the rows inside the viewport exist in the element tree, even though the
+            // list has 5000 songs.
+            assert!(window.find("song-0").bounds().size.width > px(0.));
+            assert!(window.try_find("song-40").is_none(), "offscreen rows are not built");
+            assert!(window.try_find("song-4999").is_none(), "offscreen rows are not built");
+
+            // Scrolling to a far-away row builds that window of rows instead.
+            view.update(cx, |app, _| {
+                app.playlist_scroll.scroll_to_item(2500, ScrollStrategy::Top);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("song-2500").is_some());
+            assert!(window.try_find("song-2505").is_some());
+            assert!(window.try_find("song-0").is_none(), "old rows are recycled");
+            assert!(window.try_find("song-4999").is_none());
+
+            // Search maps visible list indices to the original songs before virtualizing.
+            view.update(cx, |app, cx| app.set_playlist_search("Song 4999", window, cx));
+            window.render_frame(cx);
+            view.read_with(cx, |app, _| assert_eq!(app.visible_songs, vec![4999]));
+            assert!(window.try_find("song-4999").is_some());
+            assert!(window.try_find("song-2500").is_none());
+        })
+        .unwrap();
+    }
+
     #[test]
     fn settings_dialog_changes_size_language_and_appearance_test() {
         run_gpui_test(settings_dialog_changes_size_language_and_appearance);
@@ -3602,6 +5668,7 @@ mod tests {
                     appearance: AppearancePreference::Light,
                     theme: ColorTheme::Default,
                     lookup_source: LookupSource::MusicBrainz,
+                    lyrics_source: LyricSource::Lrclib,
                     app_id: String::new(),
                     private_key: String::new(),
                 }
@@ -4142,6 +6209,382 @@ mod tests {
             window.click("candidate-x", cx);
             view.read_with(cx, |app, _| {
                 assert!(app.candidates.is_none());
+            });
+        })
+        .unwrap();
+    }
+
+    fn lyric_candidate(
+        id: i64,
+        title: &str,
+        artist: &str,
+        album: &str,
+        synced: Option<&str>,
+        plain: Option<&str>,
+        instrumental: bool,
+    ) -> LyricCandidate {
+        LyricCandidate {
+            source: SourceId::new("lrclib"),
+            id: id.to_string(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            duration_secs: Some(204.0),
+            instrumental,
+            plain_lyrics: plain.map(str::to_string),
+            synced_lyrics: synced.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn lyrics_search_requires_file_and_title_test() {
+        run_gpui_test(lyrics_search_requires_file_and_title);
+    }
+
+    fn lyrics_search_requires_file_and_title(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let copy = TempCopy::new("empty.flac");
+        let (window, view) = open_test_window(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.start_lyric_search(window, cx);
+                assert!(!app.lyrics_pending);
+                let status = app.status.as_ref().unwrap();
+                assert_eq!(status.kind, StatusKind::Error);
+                assert!(status.text.contains("Open an audio file"), "{}", status.text);
+
+                app.open_path(&copy.path, window, cx);
+                app.inputs.title.update(cx, |state, cx| state.set_value("", window, cx));
+                app.start_lyric_search(window, cx);
+                assert!(!app.lyrics_pending);
+                assert!(app.lyrics_popup.is_none());
+                let status = app.status.as_ref().unwrap();
+                assert_eq!(status.kind, StatusKind::Error);
+                assert!(status.text.contains("Enter a song title"), "{}", status.text);
+
+                // Chinese localization of the same local validation error.
+                app.set_language(LanguagePreference::Zh, window, cx);
+                app.start_lyric_search(window, cx);
+                let status = app.status.as_ref().unwrap();
+                assert!(status.text.contains("请先填写歌曲名"), "{}", status.text);
+            });
+            window.render_frame(cx);
+            assert!(window.find("lyrics-search").bounds().size.width > px(0.));
+            assert!(window.find("lyrics-source-netease").bounds().size.width > px(0.));
+            assert!(window.find("lyrics-source-lrclib").bounds().size.width > px(0.));
+            view.read_with(cx, |app, _| {
+                assert_eq!(app.settings.lyrics_source, LyricSource::Lrclib);
+            });
+            window.click("lyrics-source-netease", cx);
+            view.read_with(cx, |app, _| {
+                assert_eq!(app.settings.lyrics_source, LyricSource::Netease);
+            });
+            window.render_frame(cx);
+            window.click("lyrics-source-lrclib", cx);
+            view.read_with(cx, |app, _| {
+                assert_eq!(app.settings.lyrics_source, LyricSource::Lrclib);
+            });
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn lyrics_popup_previews_and_downloads_same_named_lrc_test() {
+        run_gpui_test(lyrics_popup_previews_and_downloads_same_named_lrc);
+    }
+
+    fn lyrics_popup_previews_and_downloads_same_named_lrc(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let copy = TempCopy::new("empty.flac");
+        let lrc_path = copy.path.with_extension("lrc");
+        let synced = "[00:00.00]First line\n[00:10.00]Second line";
+        let (window, view) = open_test_window(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.open_path(&copy.path, window, cx);
+                assert!(!app.songs[0].has_lyrics);
+                app.show_lyric_results(
+                    vec![
+                        lyric_candidate(1, "Song", "Artist", "Album", Some(synced), Some("plain"), false),
+                        lyric_candidate(2, "Song", "Artist", "Live", None, None, true),
+                    ],
+                    cx,
+                );
+                let popup = app.lyrics_popup.as_ref().unwrap();
+                assert_eq!(popup.candidates.len(), 2);
+                assert_eq!(popup.preview, None);
+                let status = app.status.as_ref().unwrap();
+                assert_eq!(status.kind, StatusKind::Info);
+                assert!(status.text.contains("Found 2 lyric results"), "{}", status.text);
+
+                // Nothing is written before the user clicks Download.
+                assert!(!lrc_path.exists());
+            });
+            window.render_frame(cx);
+            assert!(window.find("lyric-preview-0").bounds().size.width > px(0.));
+            assert!(window.find("lyric-download-0").bounds().size.width > px(0.));
+            assert!(window.find("lyric-download-1").bounds().size.width > px(0.));
+            assert!(
+                window.try_find("lyric-preview-1").is_none(),
+                "instrumental results have no preview"
+            );
+            assert!(window.find("lyric-cancel").bounds().size.width > px(0.));
+            assert!(window.find("lyric-x").bounds().size.width > px(0.));
+
+            // Preview expands the lyric text in place without closing the popup.
+            window.click("lyric-preview-0", cx);
+            view.read_with(cx, |app, _| {
+                assert_eq!(app.lyrics_popup.as_ref().unwrap().preview, Some(0));
+                assert!(app.lyrics_popup.as_ref().unwrap().candidates[0].has_synced_lyrics());
+            });
+            window.render_frame(cx);
+            assert!(window.find("lyric-preview-line-0-0").bounds().size.width > px(0.));
+            assert!(window.find("lyric-preview-line-0-1").bounds().size.width > px(0.));
+            assert!(window.try_find("lyric-preview-line-1-0").is_none());
+
+            // Clicking the same preview button collapses it again.
+            window.click("lyric-preview-0", cx);
+            view.read_with(cx, |app, _| {
+                assert_eq!(app.lyrics_popup.as_ref().unwrap().preview, None);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("lyric-preview-line-0-0").is_none());
+
+            // Download writes the synced lyrics next to the song with the same stem.
+            window.click("lyric-download-0", cx);
+            view.read_with(cx, |app, _| {
+                assert!(app.lyrics_popup.is_none(), "popup closes after a successful download");
+                assert_eq!(fs::read_to_string(&lrc_path).unwrap(), synced);
+                assert!(app.songs[0].has_lyrics);
+                assert_eq!(app.songs[0].lyrics_path.as_deref(), Some(lrc_path.as_path()));
+                let status = app.status.as_ref().unwrap();
+                assert_eq!(status.kind, StatusKind::Success);
+                assert!(status.text.contains("Saved lyrics to"), "{}", status.text);
+                assert!(status.text.contains("empty.lrc"), "{}", status.text);
+            });
+            view.update(cx, |app, cx| {
+                // "No lyrics" filter now hides the song because it has an .lrc sibling.
+                app.toggle_no_lyrics_filter(cx);
+                assert!(app.visible_songs.is_empty());
+                app.toggle_no_lyrics_filter(cx);
+                assert_eq!(app.visible_songs, vec![0]);
+            });
+
+            // Plain-only results fall back to plainLyrics; results without lyrics cannot download.
+            view.update(cx, |app, cx| {
+                app.show_lyric_results(
+                    vec![
+                        lyric_candidate(3, "Plain", "Artist", "", None, Some("plain text"), false),
+                        lyric_candidate(4, "Instrumental", "Artist", "", None, None, true),
+                    ],
+                    cx,
+                );
+                app.download_lyric_candidate(1, cx);
+                assert_eq!(app.status.as_ref().unwrap().kind, StatusKind::Error);
+            });
+            window.render_frame(cx);
+            window.click("lyric-download-0", cx);
+            view.read_with(cx, |app, _| {
+                assert!(app.lyrics_popup.is_none());
+                assert_eq!(fs::read_to_string(&lrc_path).unwrap(), "plain text");
+            });
+
+            // Cancel closes the popup without writing.
+            view.update(cx, |app, cx| {
+                app.show_lyric_results(
+                    vec![lyric_candidate(5, "Other", "Artist", "", None, Some("other"), false)],
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            window.click("lyric-cancel", cx);
+            view.read_with(cx, |app, _| {
+                assert!(app.lyrics_popup.is_none());
+                assert_eq!(app.status.as_ref().unwrap().kind, StatusKind::Info);
+                assert!(app.status.as_ref().unwrap().text.contains("cancelled"));
+                assert_eq!(fs::read_to_string(&lrc_path).unwrap(), "plain text");
+            });
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn lyric_candidates_rank_album_and_duration_matches_test() {
+        run_gpui_test(lyric_candidates_rank_album_and_duration_matches);
+    }
+
+    fn lyric_candidates_rank_album_and_duration_matches(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let copy = TempCopy::new("empty.flac");
+        let (window, view) = open_test_window(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.open_path(&copy.path, window, cx);
+                app.track.as_mut().unwrap().duration_secs = Some(204.0);
+                app.inputs.album.update(cx, |state, cx| {
+                    state.set_value("Night Sessions", window, cx)
+                });
+                let mut none =
+                    lyric_candidate(10, "None", "A", "Other Album", Some("[00:00]none"), None, false);
+                none.duration_secs = Some(100.0);
+                let mut album_only = lyric_candidate(
+                    11,
+                    "Album",
+                    "A",
+                    "night sessions",
+                    Some("[00:00]album"),
+                    None,
+                    false,
+                );
+                album_only.duration_secs = Some(100.0);
+                let mut duration_only = lyric_candidate(
+                    12,
+                    "Duration",
+                    "A",
+                    "Other Album",
+                    Some("[00:00]duration"),
+                    None,
+                    false,
+                );
+                duration_only.duration_secs = Some(206.5);
+                let mut both = lyric_candidate(
+                    13,
+                    "Both",
+                    "A",
+                    "Night Sessions",
+                    Some("[00:00]both"),
+                    None,
+                    false,
+                );
+                both.duration_secs = Some(202.0);
+
+                app.show_lyric_results(
+                    vec![none, album_only, duration_only, both],
+                    cx,
+                );
+                let popup = app.lyrics_popup.as_ref().unwrap();
+                let ids: Vec<&str> = popup.candidates.iter().map(|c| c.id.as_str()).collect();
+                assert_eq!(ids, vec!["13", "11", "12", "10"], "full match > single match > no match");
+                assert_eq!(
+                    popup.matches,
+                    vec![
+                        LyricMatch { album: true, duration: true },
+                        LyricMatch { album: true, duration: false },
+                        LyricMatch { album: false, duration: true },
+                        LyricMatch::default(),
+                    ]
+                );
+                assert!(popup.matches[0].is_full());
+
+                // Pure helpers reject empty albums and missing durations.
+                assert!(!album_names_match("", ""));
+                assert!(!album_names_match("Album", ""));
+                assert!(!lyric_durations_match(None, Some(204.0)));
+                assert!(!lyric_durations_match(Some(204.0), None));
+                assert!(lyric_durations_match(Some(204.0), Some(207.0)));
+                assert!(!lyric_durations_match(Some(204.0), Some(207.5)));
+            });
+            window.render_frame(cx);
+            assert!(window.find("lyric-match-album-0").bounds().size.width > px(0.));
+            assert!(window.find("lyric-match-duration-0").bounds().size.width > px(0.));
+            assert!(window.find("lyric-match-album-1").bounds().size.width > px(0.));
+            assert!(window.try_find("lyric-match-duration-1").is_none());
+            assert!(window.try_find("lyric-match-album-2").is_none());
+            assert!(window.find("lyric-match-duration-2").bounds().size.width > px(0.));
+            assert!(window.try_find("lyric-match-album-3").is_none());
+            assert!(window.try_find("lyric-match-duration-3").is_none());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn netease_lyrics_require_credentials_and_qr_login_test() {
+        run_gpui_test(netease_lyrics_require_credentials_and_qr_login);
+    }
+
+    fn netease_lyrics_require_credentials_and_qr_login(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let copy = TempCopy::new("empty.flac");
+        let (window, view) = open_test_window(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.open_path(&copy.path, window, cx);
+                app.inputs.title.update(cx, |state, cx| state.set_value("乌鸦", window, cx));
+                app.settings.lookup_source = LookupSource::Netease;
+                app.settings.lyrics_source = LyricSource::Netease;
+            });
+            // Both lookup bars show their NetEase account controls simultaneously.
+            window.render_frame(cx);
+            view.update(cx, |app, cx| {
+                app.settings.app_id.clear();
+                app.settings.private_key.clear();
+                app.start_lyric_search(window, cx);
+                assert!(!app.lyrics_pending);
+                assert!(app.lyrics_popup.is_none());
+                assert!(app.qr_login.is_none());
+                let status = app.status.as_ref().unwrap();
+                assert_eq!(status.kind, StatusKind::Error);
+                assert!(status.text.contains("NetEase credentials are not configured"), "{}", status.text);
+
+                // With credentials but no valid session, search opens the QR sign-in overlay.
+                app.settings.app_id = "app-test".into();
+                app.settings.private_key = "not-a-key".into();
+                app.start_lyric_search(window, cx);
+                assert!(!app.lyrics_pending);
+                assert!(app.lyrics_popup.is_none());
+                assert!(app.qr_login.is_some(), "QR login overlay should open");
+            });
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn netease_lyric_fallback_popup_shows_source_and_downloads_cleaned_lrc_test() {
+        run_gpui_test(netease_lyric_fallback_popup_shows_source_and_downloads_cleaned_lrc);
+    }
+
+    fn netease_lyric_fallback_popup_shows_source_and_downloads_cleaned_lrc(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let copy = TempCopy::new("empty.flac");
+        let lrc_path = copy.path.with_extension("lrc");
+        let (window, view) = open_test_window(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.open_path(&copy.path, window, cx);
+                let candidates = netease_lyric_candidates(vec![netease::NeteaseLyric {
+                    song_id: "42".into(),
+                    title: "乌鸦".into(),
+                    artist: "许嵩".into(),
+                    album: "呼吸之野".into(),
+                    duration_secs: Some(204.0),
+                    lyrics: "[00:00.00]第一行\n[00:10.00]第二行".into(),
+                }]);
+                app.show_lyric_results_from(candidates, LyricSource::Netease, cx);
+                let popup = app.lyrics_popup.as_ref().unwrap();
+                assert_eq!(popup.source, LyricSource::Netease);
+                assert_eq!(popup.candidates[0].id, "42");
+                assert_eq!(
+                    popup.candidates[0].lyrics(),
+                    Some("[00:00.00]第一行\n[00:10.00]第二行")
+                );
+                let status = app.status.as_ref().unwrap();
+                assert_eq!(status.kind, StatusKind::Info);
+                assert!(status.text.contains("NetEase Cloud Music"), "{}", status.text);
+            });
+            window.render_frame(cx);
+            assert!(window.find("lyric-source-badge").bounds().size.width > px(0.));
+            window.click("lyric-download-0", cx);
+            view.read_with(cx, |app, _| {
+                assert!(app.lyrics_popup.is_none());
+                assert_eq!(
+                    fs::read_to_string(&lrc_path).unwrap(),
+                    "[00:00.00]第一行\n[00:10.00]第二行"
+                );
+                let status = app.status.as_ref().unwrap();
+                assert_eq!(status.kind, StatusKind::Success);
+                assert!(status.text.contains("Saved lyrics to"), "{}", status.text);
             });
         })
         .unwrap();
