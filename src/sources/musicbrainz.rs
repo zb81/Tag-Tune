@@ -11,8 +11,8 @@ use crate::musicbrainz::{self, LookupCandidate};
 
 pub struct MusicBrainzProvider;
 
-struct MusicBrainzPayload {
-    release_id: String,
+pub struct MusicBrainzPayload {
+    pub release_id: String,
 }
 
 fn source_id() -> SourceId {

@@ -77,6 +77,13 @@ impl SourceRegistry {
             .and_then(|entry| entry.metadata.as_deref())
     }
 
+    pub fn metadata_arc(&self, id: &SourceId) -> Option<Arc<dyn MetadataProvider>> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.descriptor.id == id)
+            .and_then(|entry| entry.metadata.clone())
+    }
+
     pub fn lyrics(&self, id: &SourceId) -> Option<&dyn LyricProvider> {
         self.entries
             .iter()
@@ -84,6 +91,21 @@ impl SourceRegistry {
             .and_then(|entry| entry.lyrics.as_deref())
     }
 
+    pub fn lyrics_arc(&self, id: &SourceId) -> Option<Arc<dyn LyricProvider>> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.descriptor.id == id)
+            .and_then(|entry| entry.lyrics.clone())
+    }
+
+    pub fn descriptor(&self, id: &SourceId) -> Option<&SourceDescriptor> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.descriptor.id == id)
+            .map(|entry| &entry.descriptor)
+    }
+
+    #[allow(dead_code)]
     pub fn contains(&self, id: &SourceId) -> bool {
         self.entries.iter().any(|entry| &entry.descriptor.id == id)
     }

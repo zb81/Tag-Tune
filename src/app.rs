@@ -23,17 +23,19 @@ use gpui_kit::{
 };
 use qrcode::{Color as QrColor, QrCode};
 
+use crate::auth::{AuthManager, AuthStatus, QrPollAction, QrStatus, netease_id};
 use crate::chinese::ChineseVariant;
 use crate::i18n::{CoverOutcome, Texts};
 use crate::library::{self, SongEntry};
-use crate::lrclib;
-use crate::musicbrainz::{self, LookupOutcome};
-use crate::netease::{self, NeteaseError, NeteaseSession, QrLogin, QrPoll};
+use crate::musicbrainz::LookupOutcome;
+use crate::netease::{self, NeteaseError, QrLogin, QrPoll};
 use crate::settings::{
-    Appearance, AppearancePreference, ColorTheme, LanguagePreference, LookupSource,
-    LyricsSource as LyricSource, Settings, UiSize,
+    Appearance, AppearancePreference, ColorTheme, LanguagePreference, Settings, UiSize,
 };
-use crate::sources::{LyricCandidate, SourceId};
+use crate::sources::{
+    LyricCandidate, MetadataCandidate, MetadataQuery, PageRequest, ProviderContext,
+    SourceDescriptor, SourceError, SourceErrorKind, SourceIcon, SourceId, SourceRegistry,
+};
 use crate::tags::{self, CoverArt, CoverChange, LoadedTrack, TagFields};
 
 /// Severity of the message shown in the status bar.
@@ -91,47 +93,6 @@ struct FieldInputs {
     comment: Entity<InputState>,
 }
 
-/// Progress of the NetEase QR sign-in dialog.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum QrStatus {
-    Starting,
-    Waiting,
-    Scanned,
-    Expired,
-    Failed(String),
-}
-
-/// State of the QR sign-in overlay.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct QrLoginUi {
-    url: Option<String>,
-    status: QrStatus,
-}
-
-/// One item in the search-results popup, backed by the source-specific candidate data needed to
-/// fetch its cover art after the user picks it.
-#[derive(Clone, Debug)]
-enum CandidateItem {
-    MusicBrainz(musicbrainz::LookupCandidate),
-    Netease(netease::NeteaseCandidate),
-}
-
-impl CandidateItem {
-    fn outcome(&self) -> &LookupOutcome {
-        match self {
-            Self::MusicBrainz(candidate) => &candidate.outcome,
-            Self::Netease(candidate) => &candidate.outcome,
-        }
-    }
-
-    fn outcome_mut(&mut self) -> &mut LookupOutcome {
-        match self {
-            Self::MusicBrainz(candidate) => &mut candidate.outcome,
-            Self::Netease(candidate) => candidate.outcome_mut(),
-        }
-    }
-}
-
 /// Applies the interface language's OpenCC script variant to the textual metadata in `outcome`.
 /// Year, track, disc and cover art are untouched, and Latin text passes through OpenCC unchanged.
 fn convert_outcome_language(outcome: &mut LookupOutcome, variant: Option<ChineseVariant>) {
@@ -151,23 +112,31 @@ fn convert_outcome_language(outcome: &mut LookupOutcome, variant: Option<Chinese
     }
 }
 
+/// Which source bar is being rendered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceBarKind {
+    Metadata,
+    Lyrics,
+}
+
+impl SourceBarKind {
+    fn id_prefix(self) -> &'static str {
+        match self {
+            Self::Metadata => "lookup",
+            Self::Lyrics => "lyrics",
+        }
+    }
+}
+
 /// Candidates per page in the search-results picker; both sources request 10 per server page.
 const CANDIDATES_PER_PAGE: usize = 10;
 
 /// Query parameters kept for server-side page requests.
 #[derive(Clone, Debug)]
-enum CandidateQuery {
-    MusicBrainz { title: String, artist: String },
-    Netease { keyword: String },
-}
-
-impl CandidateQuery {
-    fn source(&self) -> LookupSource {
-        match self {
-            Self::MusicBrainz { .. } => LookupSource::MusicBrainz,
-            Self::Netease { .. } => LookupSource::Netease,
-        }
-    }
+struct CandidateQuery {
+    source: SourceId,
+    title: String,
+    artist: String,
 }
 
 /// Open search-results picker state. Both sources paginate on the server: switching pages issues
@@ -175,7 +144,7 @@ impl CandidateQuery {
 struct CandidateList {
     query: CandidateQuery,
     /// Candidates on the current page (at most [`CANDIDATES_PER_PAGE`]).
-    items: Vec<CandidateItem>,
+    items: Vec<MetadataCandidate>,
     /// Lazily loaded picker thumbnails, aligned with `items`.
     thumbnails: Vec<Option<Arc<Image>>>,
     /// Zero-based current page.
@@ -260,35 +229,17 @@ struct LyricsPopup {
     matches: Vec<LyricMatch>,
     /// Candidate whose lyric text is currently expanded, if any.
     preview: Option<usize>,
-    source: LyricSource,
+    source: SourceId,
 }
 
 /// Result of the background lyric lookup for the source selected in the lyrics bar.
 enum LyricSearchOutcome {
     Found {
         candidates: Vec<LyricCandidate>,
-        source: LyricSource,
+        source: SourceId,
     },
     Empty,
-    FailedLrclib(lrclib::LrclibError),
-    FailedNetease(NeteaseError),
-}
-
-fn netease_lyric_candidates(items: Vec<netease::NeteaseLyric>) -> Vec<LyricCandidate> {
-    items
-        .into_iter()
-        .map(|item| LyricCandidate {
-            source: SourceId::new("netease"),
-            id: item.song_id,
-            title: item.title,
-            artist: item.artist,
-            album: item.album,
-            duration_secs: item.duration_secs,
-            instrumental: false,
-            plain_lyrics: None,
-            synced_lyrics: Some(item.lyrics),
-        })
-        .collect()
+    Failed(SourceError),
 }
 
 /// Parses a 1-based page number typed into the picker's jump box and clamps it to the available
@@ -325,12 +276,10 @@ pub struct TagTuneApp {
     settings: Settings,
     /// Whether the settings dialog is shown.
     settings_open: bool,
-    /// NetEase user session (access token obtained by QR sign-in).
-    netease_session: NeteaseSession,
-    /// Open QR sign-in overlay, when any.
-    qr_login: Option<QrLoginUi>,
-    /// Invalidates QR start/poll tasks after closing or restarting the dialog.
-    qr_seq: u64,
+    /// Registered metadata/lyric query sources.
+    registry: SourceRegistry,
+    /// Centralized account/session and QR login state.
+    auth: AuthManager,
     /// Search results waiting for the user to choose one.
     candidates: Option<CandidateList>,
     /// Page-number input for quickly jumping to another candidate page.
@@ -575,8 +524,15 @@ impl TagTuneApp {
     pub fn new_with_settings(
         window: &mut Window,
         cx: &mut Context<Self>,
-        settings: Settings,
+        mut settings: Settings,
     ) -> Self {
+        let registry = SourceRegistry::builtin();
+        if settings.normalize_sources(&registry) {
+            #[cfg(not(test))]
+            if let Err(err) = settings.save() {
+                eprintln!("tag-tune: could not save settings: {err}");
+            }
+        }
         let texts = settings.language.texts();
         let [ph_title, ph_artist, ph_album, ph_album_artist, ph_genre, ph_year, ph_track, ph_disc, ph_comment] =
             texts.input_placeholders();
@@ -651,17 +607,6 @@ impl TagTuneApp {
             }
         }));
 
-        let netease_session = {
-            #[cfg(not(test))]
-            {
-                NeteaseSession::load()
-            }
-            #[cfg(test)]
-            {
-                NeteaseSession::default()
-            }
-        };
-
         Self {
             logo: logo_image(),
             inputs: FieldInputs {
@@ -687,9 +632,8 @@ impl TagTuneApp {
             lookup_seq: 0,
             settings,
             settings_open: false,
-            netease_session,
-            qr_login: None,
-            qr_seq: 0,
+            registry,
+            auth: AuthManager::load(),
             candidates: None,
             candidate_page_input,
             candidate_resolving: false,
@@ -735,14 +679,6 @@ impl TagTuneApp {
         }
     }
 
-    /// Persists the NetEase login session (disabled under unit tests).
-    fn persist_session(&self) {
-        #[cfg(not(test))]
-        if let Err(err) = self.netease_session.save_to(&NeteaseSession::path()) {
-            eprintln!("tag-tune: could not save NetEase session: {err}");
-        }
-    }
-
     /// Resolved NetEase AppID and PrivateKey: environment variables override `settings.json`,
     /// which overrides local `.env` files. Tests bypass `.env` and the process environment so
     /// they stay deterministic.
@@ -759,14 +695,17 @@ impl TagTuneApp {
 
     /// Whether the stored user session is valid for the current AppID.
     fn netease_signed_in(&self) -> bool {
-        let (app_id, _) = self.netease_credentials();
-        self.netease_session.is_valid_for(&app_id, netease::now_ms())
+        self.auth.is_signed_in(&self.settings)
     }
 
     /// Makes sure the session has a `ncmcli_` device ID, persisting a newly generated one.
     fn ensure_netease_device_id(&mut self) {
-        if self.netease_session.ensure_device_id() {
-            self.persist_session();
+        self.auth.ensure_device_id();
+    }
+
+    fn provider_context(&self, source: &SourceId) -> ProviderContext {
+        ProviderContext {
+            auth: self.auth.snapshot(source, &self.settings),
         }
     }
 
@@ -781,7 +720,8 @@ impl TagTuneApp {
     }
 
     /// Switches the metadata source used by the editor's auto-fill button.
-    pub fn set_lookup_source(&mut self, source: LookupSource, cx: &mut Context<Self>) {
+    pub fn set_lookup_source(&mut self, source: SourceId, cx: &mut Context<Self>) {
+        let source = self.registry.resolve_metadata_source(&source);
         if self.lookup_pending || self.settings.lookup_source == source {
             return;
         }
@@ -791,7 +731,8 @@ impl TagTuneApp {
     }
 
     /// Switches the lyric lookup source used by the editor's lyrics bar.
-    pub fn set_lyrics_source(&mut self, source: LyricSource, cx: &mut Context<Self>) {
+    pub fn set_lyrics_source(&mut self, source: SourceId, cx: &mut Context<Self>) {
+        let source = self.registry.resolve_lyrics_source(&source);
         if self.lyrics_pending || self.settings.lyrics_source == source {
             return;
         }
@@ -1343,33 +1284,69 @@ impl TagTuneApp {
         cx.notify();
     }
 
+    /// Handles an error returned by a provider before or during a query. Returns true when the
+    /// error was handled.
+    fn handle_query_source_error(
+        &mut self,
+        error: SourceError,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let message = self.texts().source_error(&error);
+        if error.kind == SourceErrorKind::LoginRequired {
+            if error.source == netease_id() {
+                self.auth.clear_user_token();
+            }
+            self.status = Some(Status::error(message));
+            cx.notify();
+            if error.source == netease_id() {
+                self.start_qr_login(window, cx);
+            }
+            return;
+        }
+        self.status = Some(Status::error(message));
+        cx.notify();
+    }
+
     /// Starts a metadata lookup for the current form's Title and Artist using the selected
-    /// source (MusicBrainz or NetEase Cloud Music).
-    ///
-    /// The Title and Artist fields are normally filled from the audio file's tags; when the file
-    /// has none, the user types them into the form and presses search again.
+    /// source.
     pub fn start_lookup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let source = self.settings.lookup_source;
+        let source = self.settings.lookup_source.clone();
+        let Some(provider) = self.registry.metadata_arc(&source) else {
+            let error = SourceError::new(source, SourceErrorKind::Unsupported);
+            self.set_status(Status::error(self.texts().source_error(&error)), cx);
+            return;
+        };
         let Some(path) = self.track.as_ref().map(|info| info.path.clone()) else {
-            let message = self.texts().lookup_needs_file(source);
+            let message = self.texts().lookup_needs_file(&source);
             self.set_status(Status::error(message), cx);
             return;
         };
         let title = self.inputs.title.read(cx).value().trim().to_string();
         let artist = self.inputs.artist.read(cx).value().trim().to_string();
-        if source == LookupSource::Netease {
-            // NetEase searches by song title only, so the artist is optional.
-            if title.is_empty() {
-                let message = self.texts().lookup_missing_fields(source, true, false);
-                self.set_status(Status::error(message), cx);
-                return;
-            }
-            self.start_netease_lookup(title, artist, path, window, cx);
+        let album = self.inputs.album.read(cx).value().trim().to_string();
+        let artist_required = source.as_str() == "musicbrainz";
+        if title.is_empty() || (artist_required && artist.is_empty()) {
+            let message = self.texts().lookup_missing_fields(
+                &source,
+                title.is_empty(),
+                artist_required && artist.is_empty(),
+            );
+            self.set_status(Status::error(message), cx);
             return;
         }
-        if title.is_empty() || artist.is_empty() {
-            let message = self.texts().lookup_missing_fields(source, title.is_empty(), artist.is_empty());
-            self.set_status(Status::error(message), cx);
+        if let Err(err) = self.auth.validate_for_query(&source, &self.settings) {
+            self.handle_query_source_error(err, window, cx);
+            return;
+        }
+        let ctx = self.provider_context(&source);
+        let query = MetadataQuery {
+            title: title.clone(),
+            artist: artist.clone(),
+            album,
+        };
+        if let Err(err) = provider.validate(&ctx, &query) {
+            self.handle_query_source_error(err, window, cx);
             return;
         }
 
@@ -1379,21 +1356,20 @@ impl TagTuneApp {
         self.candidates = None;
         self.candidate_resolving = false;
         self.candidate_selected = None;
-        self.status = Some(Status::info(self.texts().searching(source, &title, &artist)));
+        let message = self.texts().searching(&source, &title, &artist);
+        self.status = Some(Status::info(message));
         cx.notify();
 
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let search_title = title.clone();
-            let search_artist = artist.clone();
+            let search_query = query.clone();
             let result = executor
                 .spawn(async move {
-                    musicbrainz::search(
-                        &search_title,
-                        &search_artist,
-                        0,
-                        musicbrainz::SEARCH_PAGE_SIZE,
-                    )
+                    let page = PageRequest {
+                        page: 0,
+                        page_size: CANDIDATES_PER_PAGE as u32,
+                    };
+                    provider.search(&ctx, &search_query, &page)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1406,126 +1382,56 @@ impl TagTuneApp {
                     return;
                 }
                 match result {
-                    Ok(page) => this.show_musicbrainz_candidates(title, artist, page, window, cx),
-                    Err(err) => {
-                        this.status = Some(Status::error(err));
-                        cx.notify();
+                    Ok(page) => {
+                        if page.candidates.is_empty() {
+                            let message = this.texts().no_matches();
+                            this.status = Some(Status::error(message));
+                            cx.notify();
+                        } else {
+                            this.open_candidate_list(
+                                source.clone(),
+                                title.clone(),
+                                artist.clone(),
+                                page.candidates,
+                                page.total,
+                                window,
+                                cx,
+                            );
+                        }
                     }
+                    Err(err) => this.handle_query_source_error(err, window, cx),
                 }
             });
         })
         .detach();
     }
 
-    /// Starts a NetEase lookup. Missing credentials open Settings; a missing/expired user
-    /// session opens the QR sign-in dialog instead of issuing a request that would return 301.
-    fn start_netease_lookup(
-        &mut self,
-        title: String,
-        artist: String,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (app_id, private_key) = self.netease_credentials();
-        if app_id.is_empty() || private_key.is_empty() {
-            let message = self.texts().netease_credentials_missing();
-            self.set_status(Status::error(message), cx);
-            return;
-        }
-        if !self.netease_session.is_valid_for(&app_id, netease::now_ms()) {
-            if self.netease_session.user_session {
-                self.netease_session.clear_user_token();
-                self.persist_session();
-            }
-            let message = self.texts().netease_login_required();
-            self.status = Some(Status::info(message));
-            self.start_qr_login(window, cx);
-            return;
-        }
-        self.ensure_netease_device_id();
-        let device_id = self.netease_session.device_id.clone();
-        let access_token = self.netease_session.access_token.clone();
-
-        self.lookup_seq = self.lookup_seq.wrapping_add(1);
-        let seq = self.lookup_seq;
-        self.lookup_pending = true;
-        self.candidates = None;
-        self.candidate_resolving = false;
-        self.candidate_selected = None;
-        self.status = Some(Status::info(self.texts().searching(
-            LookupSource::Netease,
-            &title,
-            &artist,
-        )));
-        cx.notify();
-
-        // NetEase searches by song title only; the keyword is kept for later page requests.
-        let keyword = title.clone();
-        let executor = cx.background_executor().clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let search_keyword = keyword.clone();
-            let result = executor
-                .spawn(async move {
-                    netease::search_candidates(
-                        &app_id,
-                        &private_key,
-                        &device_id,
-                        &access_token,
-                        &search_keyword,
-                        0,
-                        netease::SEARCH_PAGE_SIZE,
-                    )
-                })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if seq != this.lookup_seq {
-                    return;
-                }
-                this.lookup_pending = false;
-                if this.track.as_ref().map(|info| &info.path) != Some(&path) {
-                    cx.notify();
-                    return;
-                }
-                match result {
-                    Ok(page) => this.show_netease_candidates(keyword, page, window, cx),
-                    Err(NeteaseError::LoginRequired) => {
-                        this.netease_session.clear_user_token();
-                        this.persist_session();
-                        let message = this.texts().netease_login_required();
-                        this.status = Some(Status::error(message));
-                        cx.notify();
-                        this.start_qr_login(window, cx);
-                    }
-                    Err(err) => {
-                        let message = this.texts().netease_error(&err);
-                        this.status = Some(Status::error(message));
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Shows the first page of MusicBrainz results. Further pages are fetched from the service
-    /// with `limit` / `offset` using its reported `count` total. Fields are not touched until the
-    /// user selects an item.
+    /// Shows test-only MusicBrainz results in the candidate picker.
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn show_musicbrainz_candidates(
         &mut self,
         title: String,
         artist: String,
-        page: musicbrainz::MusicBrainzSearchPage,
+        page: crate::musicbrainz::MusicBrainzSearchPage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let items: Vec<CandidateItem> = page
+        let items = page
             .candidates
             .into_iter()
-            .map(CandidateItem::MusicBrainz)
+            .map(|candidate| MetadataCandidate {
+                source: SourceId::new("musicbrainz"),
+                outcome: candidate.outcome,
+                payload: Arc::new(crate::sources::musicbrainz::MusicBrainzPayload {
+                    release_id: candidate.release_id,
+                }),
+            })
             .collect();
         self.open_candidate_list(
-            CandidateQuery::MusicBrainz { title, artist },
+            SourceId::new("musicbrainz"),
+            title,
+            artist,
             items,
             page.total,
             window,
@@ -1533,22 +1439,31 @@ impl TagTuneApp {
         );
     }
 
-    /// Shows the first page of NetEase results. Further pages are fetched on demand using the
-    /// service's reported total and `offset` / `limit`.
+    /// Shows test-only NetEase results in the candidate picker.
+    #[cfg(test)]
     fn show_netease_candidates(
         &mut self,
-        keyword: String,
+        title: String,
         page: netease::NeteaseSearchPage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let items: Vec<CandidateItem> = page
+        let items = page
             .candidates
             .into_iter()
-            .map(CandidateItem::Netease)
+            .map(|candidate| {
+                let outcome = candidate.outcome.clone();
+                MetadataCandidate {
+                    source: SourceId::new("netease"),
+                    outcome,
+                    payload: Arc::new(candidate),
+                }
+            })
             .collect();
         self.open_candidate_list(
-            CandidateQuery::Netease { keyword },
+            SourceId::new("netease"),
+            title,
+            String::new(),
             items,
             page.total,
             window,
@@ -1560,8 +1475,10 @@ impl TagTuneApp {
     /// language's Chinese script, and starts loading thumbnails.
     fn open_candidate_list(
         &mut self,
-        query: CandidateQuery,
-        mut items: Vec<CandidateItem>,
+        source: SourceId,
+        title: String,
+        artist: String,
+        mut items: Vec<MetadataCandidate>,
         total: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1577,11 +1494,13 @@ impl TagTuneApp {
         for item in &mut items {
             convert_outcome_language(item.outcome_mut(), variant);
         }
-        // The sources supply the displayed total (MusicBrainz `count`, NetEase `recordCount`);
-        // keep it verbatim instead of deriving it from the number of rows on this page.
         let page_count = CandidateList::page_count_for_total(total);
         self.candidates = Some(CandidateList {
-            query,
+            query: CandidateQuery {
+                source,
+                title,
+                artist,
+            },
             items,
             thumbnails: vec![None; count],
             page: 0,
@@ -1608,18 +1527,15 @@ impl TagTuneApp {
         let page = list.page;
         let thumbnail_items = list.items.clone();
         let seq = self.lookup_seq;
-        for (index, item) in thumbnail_items.into_iter().enumerate() {
+        for (index, candidate) in thumbnail_items.into_iter().enumerate() {
+            let Some(provider) = self.registry.metadata_arc(&candidate.source) else {
+                continue;
+            };
+            let ctx = self.provider_context(&candidate.source);
             let executor = cx.background_executor().clone();
             cx.spawn_in(window, async move |this, cx| {
                 let bytes = executor
-                    .spawn(async move {
-                        match item {
-                            CandidateItem::MusicBrainz(candidate) => {
-                                musicbrainz::fetch_thumbnail(&candidate)
-                            }
-                            CandidateItem::Netease(candidate) => netease::fetch_thumbnail(&candidate),
-                        }
-                    })
+                    .spawn(async move { provider.thumbnail(&ctx, &candidate) })
                     .await;
                 let Some(bytes) = bytes else {
                     return;
@@ -1687,8 +1603,8 @@ impl TagTuneApp {
         self.go_to_candidates_page(target_page, window, cx);
     }
 
-    /// Requests `target_page` from the current candidate source using `offset` and the shared
-    /// page size (10), then replaces the picker's items, thumbnails and pager state.
+    /// Requests `target_page` from the current candidate source using its page size and
+    /// replaces the picker's items, thumbnails and pager state.
     fn go_to_candidates_page(
         &mut self,
         target_page: usize,
@@ -1702,14 +1618,15 @@ impl TagTuneApp {
             return;
         }
         let query = list.query.clone();
-        let source = query.source();
-        let seq = self.lookup_seq;
-        if source == LookupSource::Netease {
+        let source = query.source.clone();
+        let Some(provider) = self.registry.metadata_arc(&source) else {
+            return;
+        };
+        if source == netease_id() {
             self.ensure_netease_device_id();
         }
-        let (app_id, private_key) = self.netease_credentials();
-        let device_id = self.netease_session.device_id.clone();
-        let access_token = self.netease_session.access_token.clone();
+        let ctx = self.provider_context(&source);
+        let seq = self.lookup_seq;
         if let Some(list) = self.candidates.as_mut() {
             list.loading = true;
             list.pending_page = Some(target_page);
@@ -1720,37 +1637,18 @@ impl TagTuneApp {
 
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
-            enum FetchedPage {
-                MusicBrainz(Result<musicbrainz::MusicBrainzSearchPage, String>),
-                Netease(Result<netease::NeteaseSearchPage, NeteaseError>),
-            }
+            let search_query = MetadataQuery {
+                title: query.title.clone(),
+                artist: query.artist.clone(),
+                album: String::new(),
+            };
             let result = executor
                 .spawn(async move {
-                    match query {
-                        CandidateQuery::MusicBrainz { title, artist } => {
-                            let offset = (target_page as u32)
-                                .saturating_mul(musicbrainz::SEARCH_PAGE_SIZE);
-                            FetchedPage::MusicBrainz(musicbrainz::search(
-                                &title,
-                                &artist,
-                                offset,
-                                musicbrainz::SEARCH_PAGE_SIZE,
-                            ))
-                        }
-                        CandidateQuery::Netease { keyword } => {
-                            let offset =
-                                (target_page as u32).saturating_mul(netease::SEARCH_PAGE_SIZE);
-                            FetchedPage::Netease(netease::search_candidates(
-                                &app_id,
-                                &private_key,
-                                &device_id,
-                                &access_token,
-                                &keyword,
-                                offset,
-                                netease::SEARCH_PAGE_SIZE,
-                            ))
-                        }
-                    }
+                    let page = PageRequest {
+                        page: target_page,
+                        page_size: CANDIDATES_PER_PAGE as u32,
+                    };
+                    provider.search(&ctx, &search_query, &page)
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1760,84 +1658,57 @@ impl TagTuneApp {
                 let still_valid = this.candidates.as_ref().is_some_and(|list| {
                     list.loading
                         && list.pending_page == Some(target_page)
-                        && list.query.source() == source
+                        && list.query.source == source
                 });
                 if !still_valid {
                     return;
                 }
                 let variant = this.metadata_variant();
-                let converted = match result {
-                    FetchedPage::MusicBrainz(Ok(page)) => {
-                        let items = page
-                            .candidates
-                            .into_iter()
-                            .map(|mut candidate| {
-                                convert_outcome_language(&mut candidate.outcome, variant);
-                                CandidateItem::MusicBrainz(candidate)
-                            })
-                            .collect::<Vec<_>>();
-                        Ok((items, page.total))
-                    }
-                    FetchedPage::Netease(Ok(page)) => {
-                        let items = page
-                            .candidates
-                            .into_iter()
-                            .map(|mut candidate| {
-                                convert_outcome_language(candidate.outcome_mut(), variant);
-                                CandidateItem::Netease(candidate)
-                            })
-                            .collect::<Vec<_>>();
-                        Ok((items, page.total))
-                    }
-                    FetchedPage::MusicBrainz(Err(err)) => Err(err),
-                    FetchedPage::Netease(Err(NeteaseError::LoginRequired)) => {
-                        this.candidates = None;
-                        this.netease_session.clear_user_token();
-                        this.persist_session();
-                        let message = this.texts().netease_login_required();
-                        this.status = Some(Status::error(message));
+                match result {
+                    Ok(page) => {
+                        let mut items = page.candidates;
+                        for item in &mut items {
+                            convert_outcome_language(item.outcome_mut(), variant);
+                        }
+                        let count = items.len();
+                        if count == 0 {
+                            let message = this.texts().no_matches().to_string();
+                            if let Some(list) = this.candidates.as_mut() {
+                                list.loading = false;
+                                list.pending_page = None;
+                                list.error = Some(message);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        let page_count = CandidateList::page_count_for_total(page.total);
+                        if let Some(list) = this.candidates.as_mut() {
+                            list.loading = false;
+                            list.pending_page = None;
+                            list.items = items;
+                            list.thumbnails = vec![None; count];
+                            list.page = target_page;
+                            list.total = page.total;
+                            list.page_count = page_count;
+                            list.error = None;
+                        }
+                        this.spawn_candidate_thumbnails(window, cx);
                         cx.notify();
-                        this.start_qr_login(window, cx);
-                        return;
                     }
-                    FetchedPage::Netease(Err(err)) => Err(this.texts().netease_error(&err)),
-                };
-                let (items, total) = match converted {
-                    Ok(page) => page,
-                    Err(message) => {
+                    Err(err) if err.kind == SourceErrorKind::LoginRequired => {
+                        this.candidates = None;
+                        this.handle_query_source_error(err, window, cx);
+                    }
+                    Err(err) => {
+                        let message = this.texts().source_error(&err);
                         if let Some(list) = this.candidates.as_mut() {
                             list.loading = false;
                             list.pending_page = None;
                             list.error = Some(message);
                         }
                         cx.notify();
-                        return;
                     }
-                };
-                let count = items.len();
-                if count == 0 {
-                    let message = this.texts().no_matches().to_string();
-                    if let Some(list) = this.candidates.as_mut() {
-                        list.loading = false;
-                        list.pending_page = None;
-                        list.error = Some(message);
-                    }
-                    cx.notify();
-                    return;
                 }
-                let page_count = CandidateList::page_count_for_total(total);
-                if let Some(list) = this.candidates.as_mut() {
-                    list.loading = false;
-                    list.pending_page = None;
-                    list.items = items;
-                    list.thumbnails = vec![None; count];
-                    list.page = target_page;
-                    list.total = total;
-                    list.page_count = page_count;
-                    list.error = None;
-                }
-                this.spawn_candidate_thumbnails(window, cx);
-                cx.notify();
             });
         })
         .detach();
@@ -1872,27 +1743,17 @@ impl TagTuneApp {
         else {
             return;
         };
+        let source = candidate.source.clone();
+        let Some(provider) = self.registry.metadata_arc(&source) else {
+            return;
+        };
         let Some(path) = self.track.as_ref().map(|info| info.path.clone()) else {
             return;
         };
-        let source = match &candidate {
-            CandidateItem::MusicBrainz(_) => LookupSource::MusicBrainz,
-            CandidateItem::Netease(_) => LookupSource::Netease,
-        };
-        let netease_ctx = match &candidate {
-            CandidateItem::MusicBrainz(_) => None,
-            CandidateItem::Netease(_) => {
-                self.ensure_netease_device_id();
-                let (app_id, private_key) = self.netease_credentials();
-                Some((
-                    app_id,
-                    private_key,
-                    self.netease_session.device_id.clone(),
-                    self.netease_session.access_token.clone(),
-                ))
-            }
-        };
-
+        if source == netease_id() {
+            self.ensure_netease_device_id();
+        }
+        let ctx = self.provider_context(&source);
         let seq = self.lookup_seq;
         self.candidate_resolving = true;
         self.candidate_selected = Some(index);
@@ -1902,27 +1763,8 @@ impl TagTuneApp {
 
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result: Result<LookupOutcome, NeteaseError> = executor
-                .spawn(async move {
-                    match candidate {
-                        CandidateItem::MusicBrainz(candidate) => {
-                            Ok(musicbrainz::resolve_candidate(&candidate))
-                        }
-                        CandidateItem::Netease(candidate) => {
-                            let Some((app_id, private_key, device_id, access_token)) = netease_ctx
-                            else {
-                                return Err(NeteaseError::LoginRequired);
-                            };
-                            netease::resolve_candidate(
-                                &app_id,
-                                &private_key,
-                                &device_id,
-                                &access_token,
-                                &candidate,
-                            )
-                        }
-                    }
-                })
+            let result = executor
+                .spawn(async move { provider.resolve(&ctx, &candidate) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if seq != this.lookup_seq {
@@ -1937,19 +1779,7 @@ impl TagTuneApp {
                 }
                 match result {
                     Ok(outcome) => this.apply_lookup_from(source, outcome, window, cx),
-                    Err(NeteaseError::LoginRequired) => {
-                        this.netease_session.clear_user_token();
-                        this.persist_session();
-                        let message = this.texts().netease_login_required();
-                        this.status = Some(Status::error(message));
-                        cx.notify();
-                        this.start_qr_login(window, cx);
-                    }
-                    Err(err) => {
-                        let message = this.texts().netease_error(&err);
-                        this.status = Some(Status::error(message));
-                        cx.notify();
-                    }
+                    Err(err) => this.handle_query_source_error(err, window, cx),
                 }
             });
         })
@@ -1957,8 +1787,14 @@ impl TagTuneApp {
     }
 
     /// Searches the lyric source selected in the lyrics bar for lyrics matching the current
-    /// form's Title and Artist.
+    /// form's Title, Artist and Album.
     pub fn start_lyric_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.settings.lyrics_source.clone();
+        let Some(provider) = self.registry.lyrics_arc(&source) else {
+            let error = SourceError::new(source, SourceErrorKind::Unsupported);
+            self.set_status(Status::error(self.texts().source_error(&error)), cx);
+            return;
+        };
         let Some(path) = self.track.as_ref().map(|info| info.path.clone()) else {
             let message = self.texts().lyrics_needs_file();
             self.set_status(Status::error(message), cx);
@@ -1966,40 +1802,26 @@ impl TagTuneApp {
         };
         let title = self.inputs.title.read(cx).value().trim().to_string();
         let artist = self.inputs.artist.read(cx).value().trim().to_string();
+        let album = self.inputs.album.read(cx).value().trim().to_string();
         if title.is_empty() {
             let message = self.texts().lyrics_missing_title();
             self.set_status(Status::error(message), cx);
             return;
         }
-
-        let source = self.settings.lyrics_source;
-        let netease_ctx = if source == LyricSource::Netease {
-            let (app_id, private_key) = self.netease_credentials();
-            if app_id.is_empty() || private_key.is_empty() {
-                let message = self.texts().netease_credentials_missing();
-                self.set_status(Status::error(message), cx);
-                return;
-            }
-            if !self.netease_session.is_valid_for(&app_id, netease::now_ms()) {
-                if self.netease_session.user_session {
-                    self.netease_session.clear_user_token();
-                    self.persist_session();
-                }
-                let message = self.texts().netease_login_required();
-                self.status = Some(Status::info(message));
-                self.start_qr_login(window, cx);
-                return;
-            }
-            self.ensure_netease_device_id();
-            Some((
-                app_id,
-                private_key,
-                self.netease_session.device_id.clone(),
-                self.netease_session.access_token.clone(),
-            ))
-        } else {
-            None
+        if let Err(err) = self.auth.validate_for_query(&source, &self.settings) {
+            self.handle_query_source_error(err, window, cx);
+            return;
+        }
+        let ctx = self.provider_context(&source);
+        let query = crate::sources::LyricQuery {
+            title: title.clone(),
+            artist: artist.clone(),
+            album,
         };
+        if let Err(err) = provider.validate(&ctx, &query) {
+            self.handle_query_source_error(err, window, cx);
+            return;
+        }
 
         self.lyrics_seq = self.lyrics_seq.wrapping_add(1);
         let seq = self.lyrics_seq;
@@ -2011,54 +1833,19 @@ impl TagTuneApp {
 
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
-            let search_title = title.clone();
-            let search_artist = artist.clone();
+            let search_query = query.clone();
+            let source_for_outcome = source.clone();
             let outcome = executor
                 .spawn(async move {
-                    match source {
-                        LyricSource::Netease => {
-                            let keyword = if search_artist.is_empty() {
-                                search_title.clone()
-                            } else {
-                                format!("{search_title} {search_artist}")
-                            };
-                            let Some((app_id, private_key, device_id, access_token)) =
-                                netease_ctx
-                            else {
-                                return LyricSearchOutcome::FailedNetease(
-                                    NeteaseError::InvalidConfig(
-                                        "NetEase credentials are not configured.".into(),
-                                    ),
-                                );
-                            };
-                            match netease::search_lyrics(
-                                &app_id,
-                                &private_key,
-                                &device_id,
-                                &access_token,
-                                &keyword,
-                                5,
-                            ) {
-                                Ok(items) if !items.is_empty() => LyricSearchOutcome::Found {
-                                    candidates: netease_lyric_candidates(items),
-                                    source: LyricSource::Netease,
-                                },
-                                Ok(_) => LyricSearchOutcome::Empty,
-                                Err(err) => LyricSearchOutcome::FailedNetease(err),
+                    match provider.search(&ctx, &search_query) {
+                        Ok(candidates) if !candidates.is_empty() => {
+                            LyricSearchOutcome::Found {
+                                candidates,
+                                source: source_for_outcome,
                             }
                         }
-                        LyricSource::Lrclib => {
-                            match lrclib::search(&search_title, &search_artist, "") {
-                                Ok(candidates) if !candidates.is_empty() => {
-                                    LyricSearchOutcome::Found {
-                                        candidates,
-                                        source: LyricSource::Lrclib,
-                                    }
-                                }
-                                Ok(_) => LyricSearchOutcome::Empty,
-                                Err(err) => LyricSearchOutcome::FailedLrclib(err),
-                            }
-                        }
+                        Ok(_) => LyricSearchOutcome::Empty,
+                        Err(err) => LyricSearchOutcome::Failed(err),
                     }
                 })
                 .await;
@@ -2080,23 +1867,8 @@ impl TagTuneApp {
                         this.status = Some(Status::error(message));
                         cx.notify();
                     }
-                    LyricSearchOutcome::FailedLrclib(err) => {
-                        let message = this.texts().lrclib_error(&err);
-                        this.status = Some(Status::error(message));
-                        cx.notify();
-                    }
-                    LyricSearchOutcome::FailedNetease(NeteaseError::LoginRequired) => {
-                        this.netease_session.clear_user_token();
-                        this.persist_session();
-                        let message = this.texts().netease_login_required();
-                        this.status = Some(Status::error(message));
-                        cx.notify();
-                        this.start_qr_login(window, cx);
-                    }
-                    LyricSearchOutcome::FailedNetease(err) => {
-                        let message = this.texts().netease_error(&err);
-                        this.status = Some(Status::error(message));
-                        cx.notify();
+                    LyricSearchOutcome::Failed(err) => {
+                        this.handle_query_source_error(err, window, cx)
                     }
                 }
             });
@@ -2112,14 +1884,14 @@ impl TagTuneApp {
         candidates: Vec<LyricCandidate>,
         cx: &mut Context<Self>,
     ) {
-        self.show_lyric_results_from(candidates, LyricSource::Lrclib, cx);
+        self.show_lyric_results_from(candidates, SourceId::new("lrclib"), cx);
     }
 
     /// Opens the lyric-results popup for non-empty results from `source`.
     fn show_lyric_results_from(
         &mut self,
         candidates: Vec<LyricCandidate>,
-        source: LyricSource,
+        source: SourceId,
         cx: &mut Context<Self>,
     ) {
         if candidates.is_empty() {
@@ -2134,16 +1906,17 @@ impl TagTuneApp {
         let (candidates, matches) =
             rank_lyric_candidates(candidates, &song_album, song_duration);
         let count = candidates.len();
+        let message = if source.as_str() == "netease" {
+            self.texts().lyrics_found_netease(count)
+        } else {
+            self.texts().lyrics_found(count)
+        };
         self.lyrics_popup = Some(LyricsPopup {
             candidates,
             matches,
             preview: None,
             source,
         });
-        let message = match source {
-            LyricSource::Lrclib => self.texts().lyrics_found(count),
-            LyricSource::Netease => self.texts().lyrics_found_netease(count),
-        };
         self.status = Some(Status::info(message));
         cx.notify();
     }
@@ -2196,7 +1969,7 @@ impl TagTuneApp {
             self.set_status(Status::error(message), cx);
             return;
         };
-        match lrclib::save_lrc(&path, &lyrics) {
+        match crate::lrclib::save_lrc(&path, &lyrics) {
             Ok(lrc_path) => {
                 self.lyrics_seq = self.lyrics_seq.wrapping_add(1);
                 self.lyrics_popup = None;
@@ -2225,30 +1998,23 @@ impl TagTuneApp {
         // Validate credentials locally first so mistakes are shown in the dialog without a
         // pointless network round-trip.
         let precheck = if app_id.is_empty() || private_key.is_empty() {
-            Err(self.texts().netease_credentials_missing().to_string())
+            Err(SourceError::new(netease_id(), SourceErrorKind::MissingConfig))
         } else {
             netease::validate_private_key(&private_key)
-                .map_err(|err| self.texts().netease_error(&err))
+                .map_err(|err| crate::sources::netease::map_netease_error(&netease_id(), err))
         };
-        self.qr_seq = self.qr_seq.wrapping_add(1);
-        let seq = self.qr_seq;
-        if let Err(message) = precheck {
-            self.qr_login = Some(QrLoginUi {
-                url: None,
-                status: QrStatus::Failed(message.clone()),
-            });
+        let seq = self.auth.begin_qr_ui();
+        if let Err(error) = precheck {
+            let message = self.texts().source_error(&error);
+            self.auth.fail_qr(seq, error);
             self.status = Some(Status::error(message));
             cx.notify();
             return;
         }
         self.ensure_netease_device_id();
-        let device_id = self.netease_session.device_id.clone();
+        let device_id = self.auth.device_id().to_string();
 
         // Show the overlay immediately while the QR code is being created.
-        self.qr_login = Some(QrLoginUi {
-            url: None,
-            status: QrStatus::Starting,
-        });
         let message = self.texts().netease_qr_starting();
         self.status = Some(Status::info(message));
         cx.notify();
@@ -2267,13 +2033,13 @@ impl TagTuneApp {
                 Ok(login) => login,
                 Err(err) => {
                     let _ = this.update_in(cx, |this, _window, cx| {
-                        if seq != this.qr_seq {
+                        if seq != this.auth.qr_seq() {
                             return;
                         }
-                        let message = this.texts().netease_error(&err);
-                        if let Some(ui) = this.qr_login.as_mut() {
-                            ui.status = QrStatus::Failed(message.clone());
-                        }
+                        let error =
+                            crate::sources::netease::map_netease_error(&netease_id(), err);
+                        let message = this.texts().source_error(&error);
+                        this.auth.fail_qr(seq, error);
                         this.status = Some(Status::error(message));
                         cx.notify();
                     });
@@ -2283,12 +2049,11 @@ impl TagTuneApp {
 
             let ui_url = url.clone();
             let ready = this.update_in(cx, |this, _window, cx| -> bool {
-                if seq != this.qr_seq {
+                if seq != this.auth.qr_seq() {
                     return false;
                 }
-                if let Some(ui) = this.qr_login.as_mut() {
-                    ui.url = Some(ui_url);
-                    ui.status = QrStatus::Waiting;
+                if !this.auth.set_qr_url(seq, ui_url) {
+                    return false;
                 }
                 let message = this.texts().netease_qr_waiting();
                 this.status = Some(Status::info(message));
@@ -2317,7 +2082,7 @@ impl TagTuneApp {
                     })
                     .await;
                 let keep_going = this.update_in(cx, |this, _window, cx| -> bool {
-                    if seq != this.qr_seq {
+                    if seq != this.auth.qr_seq() {
                         return false;
                     }
                     let keep_going = this.apply_qr_poll(seq, &poll);
@@ -2335,71 +2100,47 @@ impl TagTuneApp {
 
     /// Applies one QR poll result to the overlay. Returns `true` while polling should continue.
     fn apply_qr_poll(&mut self, seq: u64, poll: &Result<QrPoll, NeteaseError>) -> bool {
-        if seq != self.qr_seq || self.qr_login.is_none() {
-            return false;
-        }
-        match poll {
-            Ok(QrPoll::Waiting) => {
-                if let Some(ui) = self.qr_login.as_mut() {
-                    ui.status = QrStatus::Waiting;
-                }
+        let action = self.auth.apply_qr_poll(seq, poll, &self.settings);
+        match action {
+            Some(QrPollAction::Waiting) => {
                 let message = self.texts().netease_qr_waiting();
                 self.status = Some(Status::info(message));
                 true
             }
-            Ok(QrPoll::Scanned) => {
-                if let Some(ui) = self.qr_login.as_mut() {
-                    ui.status = QrStatus::Scanned;
-                }
+            Some(QrPollAction::Scanned) => {
                 let message = self.texts().netease_qr_scanned();
                 self.status = Some(Status::info(message));
                 true
             }
-            Ok(QrPoll::Expired) => {
-                if let Some(ui) = self.qr_login.as_mut() {
-                    ui.status = QrStatus::Expired;
-                }
+            Some(QrPollAction::Expired) => {
                 let message = self.texts().netease_qr_expired();
                 self.status = Some(Status::info(message));
                 false
             }
-            Ok(QrPoll::Confirmed(tokens)) => {
-                let (app_id, _) = self.netease_credentials();
-                self.netease_session.app_id = app_id;
-                self.netease_session.access_token = tokens.access_token.clone();
-                self.netease_session.refresh_token = tokens.refresh_token.clone();
-                self.netease_session.expires_at_ms = tokens.expires_at_ms;
-                self.netease_session.user_session = true;
-                self.persist_session();
-                self.qr_login = None;
-                self.qr_seq = self.qr_seq.wrapping_add(1);
+            Some(QrPollAction::Confirmed) => {
                 let message = self.texts().netease_login_success();
                 self.status = Some(Status::success(message));
                 false
             }
-            Err(err) => {
-                let message = self.texts().netease_error(err);
-                if let Some(ui) = self.qr_login.as_mut() {
-                    ui.status = QrStatus::Failed(message.clone());
-                }
+            Some(QrPollAction::Failed(error)) => {
+                let message = self.texts().source_error(&error);
                 self.status = Some(Status::error(message));
                 false
             }
+            None => false,
         }
     }
 
     /// Closes the QR sign-in overlay and stops any pending poll loop.
     pub fn close_qr_login(&mut self, cx: &mut Context<Self>) {
-        if self.qr_login.take().is_some() {
-            self.qr_seq = self.qr_seq.wrapping_add(1);
+        if self.auth.close_qr_login() {
             cx.notify();
         }
     }
 
     /// Clears the stored NetEase user token (the device ID and credentials are kept).
     pub fn logout_netease(&mut self, cx: &mut Context<Self>) {
-        self.netease_session.clear_user_token();
-        self.persist_session();
+        self.auth.logout();
         let message = self.texts().netease_logged_out();
         self.status = Some(Status::info(message));
         cx.notify();
@@ -2409,18 +2150,18 @@ impl TagTuneApp {
     /// replaced; fields the match has no value for and the user's comment are left untouched.
     #[cfg(test)]
     fn apply_lookup(&mut self, outcome: LookupOutcome, window: &mut Window, cx: &mut Context<Self>) {
-        self.apply_lookup_from(LookupSource::MusicBrainz, outcome, window, cx);
+        self.apply_lookup_from(SourceId::new("musicbrainz"), outcome, window, cx);
     }
 
     /// Fills the form (and cover, when downloaded) from a NetEase Cloud Music match.
     #[cfg(test)]
     fn apply_netease_lookup(&mut self, outcome: LookupOutcome, window: &mut Window, cx: &mut Context<Self>) {
-        self.apply_lookup_from(LookupSource::Netease, outcome, window, cx);
+        self.apply_lookup_from(SourceId::new("netease"), outcome, window, cx);
     }
 
     fn apply_lookup_from(
         &mut self,
-        source: LookupSource,
+        source: SourceId,
         outcome: LookupOutcome,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2479,20 +2220,21 @@ impl TagTuneApp {
         } else {
             CoverOutcome::Added
         };
-        let message = match source {
-            LookupSource::MusicBrainz => self.texts().filled(
+        let message = if source.as_str() == "musicbrainz" {
+            self.texts().filled(
                 &outcome.title,
                 &outcome.artist,
                 &outcome.album,
                 outcome.score,
                 cover_outcome,
-            ),
-            LookupSource::Netease => self.texts().filled_netease(
+            )
+        } else {
+            self.texts().filled_netease(
                 &outcome.title,
                 &outcome.artist,
                 &outcome.album,
                 cover_outcome,
-            ),
+            )
         };
         self.status = Some(Status::success(message));
         cx.notify();
@@ -2650,10 +2392,17 @@ impl TagTuneApp {
             )
     }
 
-    /// Lyrics lookup card with its own NetEase / LRCLIB source switch. Kept in its own function
-    /// so its element tree does not grow the stack frame of `render_editor` in debug builds.
-    #[inline(never)]
     fn render_lyrics_bar(&self, cx: &mut Context<Self>) -> Div {
+        self.render_source_bar(SourceBarKind::Lyrics, cx)
+    }
+
+    fn render_lookup_bar(&self, cx: &mut Context<Self>) -> Div {
+        self.render_source_bar(SourceBarKind::Metadata, cx)
+    }
+
+    /// Generic source bar for metadata lookup or lyric lookup, driven by `SourceRegistry`.
+    #[inline(never)]
+    fn render_source_bar(&self, kind: SourceBarKind, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme().clone();
         let tx = self.texts();
         let s = self.settings.size.scale();
@@ -2661,219 +2410,109 @@ impl TagTuneApp {
         let muted = theme.muted_foreground;
         let border = theme.border;
         let card = theme.secondary;
-        let source = self.settings.lyrics_source;
-        let is_netease = source == LyricSource::Netease;
-        let (title, hint) = if is_netease {
-            (tx.lyrics_netease_title(), tx.lyrics_netease_hint())
-        } else {
-            (tx.lyrics_lrclib_title(), tx.lyrics_lrclib_hint())
+
+        let (selected, source_id, pending, descriptors) = match kind {
+            SourceBarKind::Metadata => (
+                self.settings.lookup_source.clone(),
+                self.settings.lookup_source.clone(),
+                self.lookup_pending,
+                self.registry
+                    .metadata_sources()
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ),
+            SourceBarKind::Lyrics => (
+                self.settings.lyrics_source.clone(),
+                self.settings.lyrics_source.clone(),
+                self.lyrics_pending,
+                self.registry
+                    .lyric_sources()
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ),
         };
-        let lyrics_search_label =
-            if self.lyrics_pending { tx.lyrics_searching() } else { tx.lyrics_search() };
-        let mut controls = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .child(self.lyrics_source_button(
+        let descriptor = self.registry.descriptor(&source_id).cloned();
+        let badge_label = descriptor
+            .as_ref()
+            .map(|descriptor| match descriptor.icon {
+                SourceIcon::Badge(label) => label,
+            })
+            .unwrap_or("?");
+        let (title, hint, search_label) = match kind {
+            SourceBarKind::Metadata => (
+                tx.source_metadata_title(&source_id),
+                tx.source_metadata_hint(&source_id),
+                tx.source_metadata_search_label(&source_id, pending),
+            ),
+            SourceBarKind::Lyrics => (
+                tx.source_lyrics_title(&source_id),
+                tx.source_lyrics_hint(&source_id),
+                if pending { tx.lyrics_searching() } else { tx.lyrics_search() }.to_string(),
+            ),
+        };
+        let search_id = match kind {
+            SourceBarKind::Metadata => "lookup-search",
+            SourceBarKind::Lyrics => "lyrics-search",
+        };
+        let mut controls = div().flex().items_center().gap_2().w_full();
+        for entry in &descriptors {
+            controls = controls.child(self.source_bar_button(
                 cx,
-                "lyrics-source-lrclib",
-                tx.source_lrclib(),
-                !is_netease,
-                LyricSource::Lrclib,
-            ))
-            .child(self.lyrics_source_button(
-                cx,
-                "lyrics-source-netease",
-                tx.source_netease(),
-                is_netease,
-                LyricSource::Netease,
-            ))
-            .child(div().flex_1());
-        if is_netease {
-            let signed_in = self.netease_signed_in();
-            let (app_id, private_key) = self.netease_credentials();
-            let credentials_ready = !app_id.is_empty() && !private_key.is_empty();
-            let account_dot = if signed_in {
-                theme.success
-            } else if credentials_ready {
-                muted
-            } else {
-                theme.danger
-            };
-            let account_label = if signed_in {
-                tx.netease_signed_in_short()
-            } else if credentials_ready {
-                tx.netease_signed_out_short()
-            } else {
-                tx.netease_credentials_short()
-            };
-            let login_label = if signed_in { tx.netease_relogin() } else { tx.netease_login() };
-            controls = controls
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(div().size(px(7.)).rounded_full().bg(account_dot))
-                        .child(
-                            Label::new(account_label)
-                                .text_size(px(12. * s))
-                                .text_color(muted),
-                        ),
-                )
-                .child(
-                    Button::new("lyrics-netease-login")
-                        .small()
-                        .label(login_label)
-                        .on_click(cx.listener(|this, _, window, cx| this.start_qr_login(window, cx))),
-                );
+                kind,
+                entry,
+                &entry.id == &selected,
+            ));
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .min_h(px(132. * s))
-            .p_3()
-            .rounded(px(12. * s))
-            .bg(card)
-            .border_1()
-            .border_color(border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .w_full()
+        controls = controls.child(div().flex_1());
+        if descriptor.as_ref().is_some_and(|descriptor| descriptor.auth.is_some()) {
+            let status = self.auth.status(&source_id, &self.settings);
+            if status != AuthStatus::NotRequired {
+                let dot = match status {
+                    AuthStatus::Ready => theme.success,
+                    AuthStatus::MissingConfig => theme.danger,
+                    _ => muted,
+                };
+                let label = tx.auth_status_label(&source_id, &status);
+                let login_label = if status == AuthStatus::Ready {
+                    tx.netease_relogin()
+                } else {
+                    tx.netease_login()
+                };
+                let login_id = match kind {
+                    SourceBarKind::Metadata => format!("{}-login", source_id.as_str()),
+                    SourceBarKind::Lyrics => format!("lyrics-{}-login", source_id.as_str()),
+                };
+                controls = controls
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .w(px(34. * s))
-                            .h(px(34. * s))
-                            .flex_shrink_0()
-                            .rounded(px(8. * s))
-                            .bg(theme.accent)
+                            .gap_1p5()
+                            .child(div().size(px(7.)).rounded_full().bg(dot))
                             .child(
-                                Label::new("LRC")
-                                    .text_size(px(10. * s))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.accent_foreground),
+                                Label::new(label)
+                                    .id(SharedString::from(format!(
+                                        "{}-{}-auth-label",
+                                        kind.id_prefix(),
+                                        source_id.as_str()
+                                    )))
+                                    .text_size(px(12. * s))
+                                    .text_color(muted),
                             ),
                     )
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Label::new(title)
-                                .text_size(px(13. * s))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fg),
-                        ),
-                    )
-                    .child(
-                        Button::new("lyrics-search")
-                            .flex_shrink_0()
-                            .label(lyrics_search_label)
-                            .icon(IconName::Globe)
-                            .loading(self.lyrics_pending)
-                            .disabled(self.lyrics_pending)
+                        Button::new(SharedString::from(login_id))
+                            .small()
+                            .label(login_label)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.start_lyric_search(window, cx)
+                                this.start_qr_login(window, cx)
                             })),
-                    ),
-            )
-            .child(Label::new(hint).w_full().text_size(px(12. * s)).text_color(muted))
-            .child(controls)
-    }
-
-    /// Metadata lookup card (MusicBrainz / NetEase Cloud Music). Kept separate from
-    /// `render_editor` so debug builds keep small stack frames on the Windows main thread.
-    #[inline(never)]
-    fn render_lookup_bar(&self, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme().clone();
-        let tx = self.texts();
-        let s = self.settings.size.scale();
-        let muted = theme.muted_foreground;
-        let fg = theme.foreground;
-        let border = theme.border;
-        let card = theme.secondary;
-
-        let source = self.settings.lookup_source;
-        let is_mb = source == LookupSource::MusicBrainz;
-        let badge_label = if is_mb { "MB" } else { "NE" };
-        let (source_title, source_hint, search_label) = if is_mb {
-            (
-                tx.mb_title(),
-                tx.mb_hint(),
-                if self.lookup_pending { tx.mb_searching() } else { tx.mb_search() },
-            )
-        } else {
-            (
-                tx.ne_title(),
-                tx.ne_hint(),
-                if self.lookup_pending { tx.ne_searching() } else { tx.ne_search() },
-            )
-        };
-        let signed_in = self.netease_signed_in();
-        let mut lookup_controls = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .child(self.source_button(
-                cx,
-                "lookup-source-musicbrainz",
-                tx.source_musicbrainz(),
-                is_mb,
-                LookupSource::MusicBrainz,
-            ))
-            .child(self.source_button(
-                cx,
-                "lookup-source-netease",
-                tx.source_netease(),
-                !is_mb,
-                LookupSource::Netease,
-            ))
-            .child(div().flex_1());
-        if !is_mb {
-            let (app_id, private_key) = self.netease_credentials();
-            let credentials_ready = !app_id.is_empty() && !private_key.is_empty();
-            let account_dot = if signed_in {
-                theme.success
-            } else if credentials_ready {
-                muted
-            } else {
-                theme.danger
-            };
-            let account_label = if signed_in {
-                tx.netease_signed_in_short()
-            } else if credentials_ready {
-                tx.netease_signed_out_short()
-            } else {
-                tx.netease_credentials_short()
-            };
-            let login_label = if signed_in { tx.netease_relogin() } else { tx.netease_login() };
-            lookup_controls = lookup_controls
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(div().size(px(7.)).rounded_full().bg(account_dot))
-                        .child(
-                            Label::new(account_label)
-                                .text_size(px(12. * s))
-                                .text_color(muted),
-                        ),
-                )
-                .child(
-                    Button::new("netease-login")
-                        .small()
-                        .label(login_label)
-                        .on_click(cx.listener(|this, _, window, cx| this.start_qr_login(window, cx))),
-                );
+                    );
+            }
         }
+
         div()
             .flex()
             .flex_col()
@@ -2910,29 +2549,56 @@ impl TagTuneApp {
                     )
                     .child(
                         div().flex_1().min_w_0().child(
-                            Label::new(source_title)
+                            Label::new(title)
                                 .text_size(px(13. * s))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(fg),
                         ),
                     )
                     .child(
-                        Button::new("lookup-search")
+                        Button::new(search_id)
                             .flex_shrink_0()
                             .label(search_label)
                             .icon(IconName::Globe)
-                            .loading(self.lookup_pending)
-                            .disabled(self.lookup_pending)
-                            .on_click(cx.listener(|this, _, window, cx| this.start_lookup(window, cx))),
+                            .loading(pending)
+                            .disabled(pending)
+                            .on_click(cx.listener(move |this, _, window, cx| match kind {
+                                SourceBarKind::Metadata => this.start_lookup(window, cx),
+                                SourceBarKind::Lyrics => this.start_lyric_search(window, cx),
+                            })),
                     ),
             )
-            .child(
-                Label::new(source_hint)
-                    .w_full()
-                    .text_size(px(12. * s))
-                    .text_color(muted),
-            )
-            .child(lookup_controls)
+            .child(Label::new(hint).w_full().text_size(px(12. * s)).text_color(muted))
+            .child(controls)
+    }
+
+    fn source_bar_button(
+        &self,
+        cx: &mut Context<Self>,
+        kind: SourceBarKind,
+        descriptor: &SourceDescriptor,
+        selected: bool,
+    ) -> Button {
+        let tx = self.texts();
+        let pending = match kind {
+            SourceBarKind::Metadata => self.lookup_pending,
+            SourceBarKind::Lyrics => self.lyrics_pending,
+        };
+        let id = SharedString::from(format!(
+            "{}-source-{}",
+            kind.id_prefix(),
+            descriptor.id.as_str()
+        ));
+        let button = Button::new(id)
+            .small()
+            .label(tx.source_short_name(&descriptor.id))
+            .disabled(pending);
+        let button = if selected { button.primary() } else { button };
+        let source = descriptor.id.clone();
+        button.on_click(cx.listener(move |this, _, _window, cx| match kind {
+            SourceBarKind::Metadata => this.set_lookup_source(source.clone(), cx),
+            SourceBarKind::Lyrics => this.set_lyrics_source(source.clone(), cx),
+        }))
     }
 
     /// Editable tag form card, split out of `render_editor` to keep stack frames small.
@@ -3700,40 +3366,6 @@ impl TagTuneApp {
         )
     }
 
-    /// Small segmented-control button used to switch the metadata source.
-    fn source_button(
-        &self,
-        cx: &mut Context<Self>,
-        id: &'static str,
-        label: &'static str,
-        selected: bool,
-        source: LookupSource,
-    ) -> Button {
-        let button = Button::new(id)
-            .small()
-            .label(label)
-            .disabled(self.lookup_pending);
-        let button = if selected { button.primary() } else { button };
-        button.on_click(cx.listener(move |this, _, _window, cx| this.set_lookup_source(source, cx)))
-    }
-
-    /// Small segmented-control button used to switch the lyric lookup source.
-    fn lyrics_source_button(
-        &self,
-        cx: &mut Context<Self>,
-        id: &'static str,
-        label: &'static str,
-        selected: bool,
-        source: LyricSource,
-    ) -> Button {
-        let button = Button::new(id)
-            .small()
-            .label(label)
-            .disabled(self.lyrics_pending);
-        let button = if selected { button.primary() } else { button };
-        button.on_click(cx.listener(move |this, _, _window, cx| this.set_lyrics_source(source, cx)))
-    }
-
     fn render_settings_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let tx = self.texts();
@@ -3874,7 +3506,7 @@ impl TagTuneApp {
                     .label(login_label)
                     .on_click(cx.listener(|this, _, window, cx| this.start_qr_login(window, cx))),
             );
-        if !self.netease_session.access_token.is_empty() {
+        if !self.auth.snapshot(&netease_id(), &self.settings).access_token.is_empty() {
             account_row = account_row.child(
                 Button::new("settings-netease-logout")
                     .small()
@@ -4464,17 +4096,18 @@ impl TagTuneApp {
             }
         }
 
-        let source_label = match self.lyrics_popup.as_ref().map(|popup| popup.source) {
-            Some(LyricSource::Netease) => tx.lyrics_source_netease(),
-            _ => tx.lyrics_source_lrclib(),
-        };
+        let source_label = self
+            .lyrics_popup
+            .as_ref()
+            .map(|popup| tx.source_name(&popup.source))
+            .unwrap_or_else(|| tx.lyrics_source_lrclib().to_string());
         let source_badge = div()
             .px(px(7. * s))
             .py(px(2. * s))
             .rounded_full()
             .bg(theme.primary.opacity(0.16))
             .child(
-                Label::new(source_label)
+                Label::new(SharedString::from(source_label))
                     .id("lyric-source-badge")
                     .text_size(px(10. * s))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -4604,34 +4237,27 @@ impl TagTuneApp {
         let muted = theme.muted_foreground;
         let border = theme.border;
 
-        let (status_text, status_color, show_qr, retry_label) = match self.qr_login.as_ref() {
-            Some(ui) => match &ui.status {
-                QrStatus::Starting => (tx.netease_qr_starting().to_string(), muted, false, None),
-                QrStatus::Waiting => (
-                    tx.netease_qr_waiting().to_string(),
-                    muted,
-                    ui.url.is_some(),
-                    None,
-                ),
-                QrStatus::Scanned => (
-                    tx.netease_qr_scanned().to_string(),
-                    theme.success,
-                    ui.url.is_some(),
-                    None,
-                ),
-                QrStatus::Expired => (
-                    tx.netease_qr_expired().to_string(),
-                    theme.danger,
-                    false,
-                    Some(tx.netease_qr_refresh()),
-                ),
-                QrStatus::Failed(message) => (
-                    message.clone(),
-                    theme.danger,
-                    false,
-                    Some(tx.netease_qr_retry()),
-                ),
-            },
+        let (status_text, status_color, show_qr, retry_label) = match self.auth.login_ui() {
+            Some(ui) => {
+                let status_text = tx.qr_status_label(&ui.status);
+                match &ui.status {
+                    QrStatus::Starting => (status_text, muted, false, None),
+                    QrStatus::Waiting => (status_text, muted, ui.url.is_some(), None),
+                    QrStatus::Scanned => (status_text, theme.success, ui.url.is_some(), None),
+                    QrStatus::Expired => (
+                        status_text,
+                        theme.danger,
+                        false,
+                        Some(tx.netease_qr_refresh()),
+                    ),
+                    QrStatus::Failed(_) => (
+                        status_text,
+                        theme.danger,
+                        false,
+                        Some(tx.netease_qr_retry()),
+                    ),
+                }
+            }
             None => (String::new(), muted, false, None),
         };
 
@@ -4649,8 +4275,8 @@ impl TagTuneApp {
             .min_h(px(212. * s));
         if show_qr {
             let url = self
-                .qr_login
-                .as_ref()
+                .auth
+                .login_ui()
                 .and_then(|ui| ui.url.as_deref())
                 .unwrap_or("");
             body = body
@@ -4771,7 +4397,7 @@ impl Render for TagTuneApp {
         if self.lyrics_popup.is_some() {
             root = root.child(self.render_lyrics_overlay(cx));
         }
-        if self.qr_login.is_some() {
+        if self.auth.login_ui().is_some() {
             root = root.child(self.render_qr_overlay(cx));
         }
         root
@@ -4781,6 +4407,12 @@ impl Render for TagTuneApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::QrLoginUi;
+    use crate::sources::provider::{LyricProvider, MetadataProvider};
+    use crate::sources::registry::SourceEntry;
+    use crate::sources::{
+        LyricQuery, MetadataSearchPage, SourceCapabilities, SourceDescriptor, SourceIcon,
+    };
     use gpui_kit::base::Root;
     use gpui_kit::size;
     use gpui_kit::test::TestWindowExt as _;
@@ -5667,8 +5299,8 @@ mod tests {
                     language: LanguagePreference::ZhHant,
                     appearance: AppearancePreference::Light,
                     theme: ColorTheme::Default,
-                    lookup_source: LookupSource::MusicBrainz,
-                    lyrics_source: LyricSource::Lrclib,
+                    lookup_source: SourceId::new("musicbrainz"),
+                    lyrics_source: SourceId::new("lrclib"),
                     app_id: String::new(),
                     private_key: String::new(),
                 }
@@ -5757,8 +5389,8 @@ mod tests {
             // Switch the metadata source from the editor bar.
             window.click("lookup-source-netease", cx);
             assert_eq!(
-                view.read_with(cx, |app, _| app.settings.lookup_source),
-                LookupSource::Netease
+                view.read_with(cx, |app, _| app.settings.lookup_source.clone()),
+                SourceId::new("netease")
             );
             window.render_frame(cx);
             assert!(window.find("netease-login").bounds().size.width > px(0.));
@@ -5775,8 +5407,8 @@ mod tests {
             window.render_frame(cx);
             window.click("lookup-source-musicbrainz", cx);
             assert_eq!(
-                view.read_with(cx, |app, _| app.settings.lookup_source),
-                LookupSource::MusicBrainz
+                view.read_with(cx, |app, _| app.settings.lookup_source.clone()),
+                SourceId::new("musicbrainz")
             );
         })
         .unwrap();
@@ -5834,7 +5466,7 @@ mod tests {
                 app.open_path(&copy.path, window, cx);
                 app.inputs.title.update(cx, |state, cx| state.set_value("乌鸦", window, cx));
                 app.inputs.artist.update(cx, |state, cx| state.set_value("许嵩", window, cx));
-                app.set_lookup_source(LookupSource::Netease, cx);
+                app.set_lookup_source(SourceId::new("netease"), cx);
                 app.settings_open = false;
                 app.start_lookup(window, cx);
 
@@ -5887,7 +5519,7 @@ mod tests {
             view.update(cx, |app, cx| {
                 app.open_path(&copy.path, window, cx);
                 app.inputs.comment.update(cx, |state, cx| state.set_value("My own note", window, cx));
-                app.settings.lookup_source = LookupSource::Netease;
+                app.settings.lookup_source = SourceId::new("netease");
                 app.apply_netease_lookup(sample_outcome(true), window, cx);
                 let fields = app.fields(cx);
                 assert_eq!(fields.title, "乌鸦");
@@ -6047,43 +5679,36 @@ mod tests {
         .unwrap();
     }
 
-    fn sample_candidate(title: &str, album: &str, track: &str, cover: bool) -> CandidateItem {
+    fn sample_candidate(title: &str, album: &str, track: &str, cover: bool) -> MetadataCandidate {
         let mut outcome = sample_outcome(cover);
         outcome.title = title.into();
         outcome.album = album.into();
         outcome.track = track.into();
-        CandidateItem::MusicBrainz(musicbrainz::LookupCandidate {
-            // Empty release ID means resolving needs no network (cover, if any, is in the outcome).
-            release_id: String::new(),
+        MetadataCandidate {
+            source: SourceId::new("musicbrainz"),
             outcome,
-        })
+            // Empty release ID means resolving needs no network (cover, if any, is in the outcome).
+            payload: Arc::new(crate::sources::musicbrainz::MusicBrainzPayload {
+                release_id: String::new(),
+            }),
+        }
     }
 
     /// Opens the candidate picker with a synthetic first MusicBrainz page. `total` controls the
     /// pager independently of how many items are supplied.
     fn show_test_candidates(
         app: &mut TagTuneApp,
-        items: Vec<CandidateItem>,
+        items: Vec<MetadataCandidate>,
         total: usize,
         window: &mut Window,
         cx: &mut Context<TagTuneApp>,
     ) {
-        let candidates = items
-            .into_iter()
-            .map(|item| match item {
-                CandidateItem::MusicBrainz(candidate) => candidate,
-                CandidateItem::Netease(_) => panic!("expected MusicBrainz candidates"),
-            })
-            .collect::<Vec<_>>();
-        app.show_musicbrainz_candidates(
+        app.open_candidate_list(
+            SourceId::new("musicbrainz"),
             "测试歌曲".into(),
             "测试歌手".into(),
-            musicbrainz::MusicBrainzSearchPage {
-                candidates,
-                total,
-                offset: 0,
-                limit: musicbrainz::SEARCH_PAGE_SIZE,
-            },
+            items,
+            total,
             window,
             cx,
         );
@@ -6273,16 +5898,16 @@ mod tests {
             assert!(window.find("lyrics-source-netease").bounds().size.width > px(0.));
             assert!(window.find("lyrics-source-lrclib").bounds().size.width > px(0.));
             view.read_with(cx, |app, _| {
-                assert_eq!(app.settings.lyrics_source, LyricSource::Lrclib);
+                assert_eq!(app.settings.lyrics_source, SourceId::new("lrclib"));
             });
             window.click("lyrics-source-netease", cx);
             view.read_with(cx, |app, _| {
-                assert_eq!(app.settings.lyrics_source, LyricSource::Netease);
+                assert_eq!(app.settings.lyrics_source, SourceId::new("netease"));
             });
             window.render_frame(cx);
             window.click("lyrics-source-lrclib", cx);
             view.read_with(cx, |app, _| {
-                assert_eq!(app.settings.lyrics_source, LyricSource::Lrclib);
+                assert_eq!(app.settings.lyrics_source, SourceId::new("lrclib"));
             });
         })
         .unwrap();
@@ -6510,8 +6135,8 @@ mod tests {
             view.update(cx, |app, cx| {
                 app.open_path(&copy.path, window, cx);
                 app.inputs.title.update(cx, |state, cx| state.set_value("乌鸦", window, cx));
-                app.settings.lookup_source = LookupSource::Netease;
-                app.settings.lyrics_source = LyricSource::Netease;
+                app.settings.lookup_source = SourceId::new("netease");
+                app.settings.lyrics_source = SourceId::new("netease");
             });
             // Both lookup bars show their NetEase account controls simultaneously.
             window.render_frame(cx);
@@ -6521,7 +6146,7 @@ mod tests {
                 app.start_lyric_search(window, cx);
                 assert!(!app.lyrics_pending);
                 assert!(app.lyrics_popup.is_none());
-                assert!(app.qr_login.is_none());
+                assert!(app.auth.login_ui().is_none());
                 let status = app.status.as_ref().unwrap();
                 assert_eq!(status.kind, StatusKind::Error);
                 assert!(status.text.contains("NetEase credentials are not configured"), "{}", status.text);
@@ -6532,7 +6157,7 @@ mod tests {
                 app.start_lyric_search(window, cx);
                 assert!(!app.lyrics_pending);
                 assert!(app.lyrics_popup.is_none());
-                assert!(app.qr_login.is_some(), "QR login overlay should open");
+                assert!(app.auth.login_ui().is_some(), "QR login overlay should open");
             });
         })
         .unwrap();
@@ -6553,17 +6178,19 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             view.update(cx, |app, cx| {
                 app.open_path(&copy.path, window, cx);
-                let candidates = netease_lyric_candidates(vec![netease::NeteaseLyric {
-                    song_id: "42".into(),
-                    title: "乌鸦".into(),
-                    artist: "许嵩".into(),
-                    album: "呼吸之野".into(),
-                    duration_secs: Some(204.0),
-                    lyrics: "[00:00.00]第一行\n[00:10.00]第二行".into(),
-                }]);
-                app.show_lyric_results_from(candidates, LyricSource::Netease, cx);
+                let candidates = vec![crate::sources::netease::netease_lyric_candidate(
+                    netease::NeteaseLyric {
+                        song_id: "42".into(),
+                        title: "乌鸦".into(),
+                        artist: "许嵩".into(),
+                        album: "呼吸之野".into(),
+                        duration_secs: Some(204.0),
+                        lyrics: "[00:00.00]第一行\n[00:10.00]第二行".into(),
+                    },
+                )];
+                app.show_lyric_results_from(candidates, SourceId::new("netease"), cx);
                 let popup = app.lyrics_popup.as_ref().unwrap();
-                assert_eq!(popup.source, LyricSource::Netease);
+                assert_eq!(popup.source, SourceId::new("netease"));
                 assert_eq!(popup.candidates[0].id, "42");
                 assert_eq!(
                     popup.candidates[0].lyrics(),
@@ -6590,10 +6217,227 @@ mod tests {
         .unwrap();
     }
 
+    struct ScriptedMetadataProvider {
+        descriptor: SourceDescriptor,
+        error: SourceErrorKind,
+    }
+
+    impl MetadataProvider for ScriptedMetadataProvider {
+        fn descriptor(&self) -> &SourceDescriptor {
+            &self.descriptor
+        }
+        fn validate(&self, _: &ProviderContext, _: &MetadataQuery) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn search(
+            &self,
+            _: &ProviderContext,
+            _: &MetadataQuery,
+            _: &PageRequest,
+        ) -> Result<MetadataSearchPage, SourceError> {
+            Err(SourceError::new(
+                self.descriptor.id.clone(),
+                self.error.clone(),
+            ))
+        }
+        fn thumbnail(&self, _: &ProviderContext, _: &MetadataCandidate) -> Option<Vec<u8>> {
+            None
+        }
+        fn resolve(
+            &self,
+            _: &ProviderContext,
+            _: &MetadataCandidate,
+        ) -> Result<LookupOutcome, SourceError> {
+            Ok(sample_outcome(false))
+        }
+    }
+
+    struct CountingLyricProvider {
+        descriptor: SourceDescriptor,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail: bool,
+    }
+
+    impl LyricProvider for CountingLyricProvider {
+        fn descriptor(&self) -> &SourceDescriptor {
+            &self.descriptor
+        }
+        fn validate(&self, _: &ProviderContext, _: &LyricQuery) -> Result<(), SourceError> {
+            Ok(())
+        }
+        fn search(
+            &self,
+            _: &ProviderContext,
+            _: &LyricQuery,
+        ) -> Result<Vec<LyricCandidate>, SourceError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                Err(SourceError::with_detail(
+                    self.descriptor.id.clone(),
+                    SourceErrorKind::Network,
+                    "x",
+                ))
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn fake_lyric_descriptor(id: &str, order: u16) -> SourceDescriptor {
+        SourceDescriptor {
+            id: SourceId::new(id),
+            icon: SourceIcon::Badge("T"),
+            order,
+            capabilities: SourceCapabilities {
+                lyrics: true,
+                lyrics_download: true,
+                ..Default::default()
+            },
+            auth: None,
+        }
+    }
+
+    #[test]
+    fn provider_auth_errors_follow_central_orchestration_test() {
+        run_gpui_test(provider_auth_errors_follow_central_orchestration);
+    }
+
+    fn provider_auth_errors_follow_central_orchestration(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let copy = TempCopy::new("empty.flac");
+        let (window, view) = open_test_window(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.open_path(&copy.path, window, cx);
+                app.settings.app_id = "app-test".into();
+                app.settings.private_key = "key".into();
+                app.settings.lookup_source = SourceId::new("netease");
+                app.inputs.title.update(cx, |state, cx| state.set_value("乌鸦", window, cx));
+                app.inputs.artist.update(cx, |state, cx| state.set_value("许嵩", window, cx));
+                let descriptor = crate::sources::netease::descriptor();
+                app.registry = SourceRegistry::new(vec![SourceEntry {
+                    descriptor: descriptor.clone(),
+                    metadata: Some(Arc::new(ScriptedMetadataProvider {
+                        descriptor,
+                        error: SourceErrorKind::LoginRequired,
+                    })),
+                    lyrics: None,
+                }]);
+                app.auth.netease.app_id = "app-test".into();
+                app.auth.netease.access_token = "user-token".into();
+                app.auth.netease.user_session = true;
+                app.auth.netease.expires_at_ms = netease::now_ms() + 3_600_000;
+                app.start_lookup(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert!(!app.lookup_pending);
+            assert!(app.candidates.is_none());
+            assert!(app.auth.netease.access_token.is_empty());
+            assert!(app.auth.login_ui().is_some(), "QR login overlay should open");
+            let status = app.status.as_ref().unwrap();
+            assert_eq!(status.kind, StatusKind::Error);
+            assert!(!status.text.is_empty());
+        });
+
+        // NotAuthorized keeps the session and does not open the QR dialog.
+        view.update(cx, |app, _| {
+            app.auth.close_qr_login();
+            app.auth.netease.access_token = "user-token".into();
+            app.auth.netease.user_session = true;
+            app.auth.netease.expires_at_ms = netease::now_ms() + 3_600_000;
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| {
+                let mut descriptor = crate::sources::netease::descriptor();
+                descriptor.auth = None;
+                app.registry = SourceRegistry::new(vec![SourceEntry {
+                    descriptor: descriptor.clone(),
+                    metadata: Some(Arc::new(ScriptedMetadataProvider {
+                        descriptor,
+                        error: SourceErrorKind::NotAuthorized,
+                    })),
+                    lyrics: None,
+                }]);
+                app.start_lookup(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert_eq!(app.auth.netease.access_token, "user-token");
+            assert!(app.auth.login_ui().is_none());
+            let status = app.status.as_ref().unwrap();
+            assert_eq!(status.kind, StatusKind::Error);
+            assert!(status.text.contains("not authorized"), "{}", status.text);
+        });
+    }
+
+    #[test]
+    fn failing_lyric_source_never_falls_back_to_other_source_test() {
+        run_gpui_test(failing_lyric_source_never_falls_back_to_other_source);
+    }
+
+    fn failing_lyric_source_never_falls_back_to_other_source(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let copy = TempCopy::new("empty.flac");
+        let (window, view) = open_test_window(cx);
+        let lrclib_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let other_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lrclib_calls_clone = lrclib_calls.clone();
+        let other_calls_clone = other_calls.clone();
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |app, cx| {
+                app.open_path(&copy.path, window, cx);
+                app.inputs.title.update(cx, |state, cx| state.set_value("乌鸦", window, cx));
+                app.settings.lyrics_source = SourceId::new("lrclib");
+                let lr = fake_lyric_descriptor("lrclib", 0);
+                let other = fake_lyric_descriptor("other", 1);
+                app.registry = SourceRegistry::new(vec![
+                    SourceEntry {
+                        descriptor: lr.clone(),
+                        metadata: None,
+                        lyrics: Some(Arc::new(CountingLyricProvider {
+                            descriptor: lr,
+                            calls: lrclib_calls_clone,
+                            fail: true,
+                        })),
+                    },
+                    SourceEntry {
+                        descriptor: other.clone(),
+                        metadata: None,
+                        lyrics: Some(Arc::new(CountingLyricProvider {
+                            descriptor: other,
+                            calls: other_calls_clone,
+                            fail: false,
+                        })),
+                    },
+                ]);
+                app.start_lyric_search(window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let app = view.read(cx);
+            assert!(!app.lyrics_pending);
+            assert!(app.lyrics_popup.is_none());
+            let status = app.status.as_ref().unwrap();
+            assert_eq!(status.kind, StatusKind::Error);
+            assert!(status.text.contains("Network error contacting LRCLIB"), "{}", status.text);
+        });
+        assert_eq!(lrclib_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(other_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn parse_page_jump_clamps_to_available_pages() {
         // The picker page count and both sources' server-page sizes stay in sync.
-        assert_eq!(CANDIDATES_PER_PAGE as u32, musicbrainz::SEARCH_PAGE_SIZE);
+        assert_eq!(CANDIDATES_PER_PAGE as u32, crate::musicbrainz::SEARCH_PAGE_SIZE);
         assert_eq!(CANDIDATES_PER_PAGE as u32, netease::SEARCH_PAGE_SIZE);
         assert_eq!(parse_page_jump("1", 4), Some(0));
         assert_eq!(parse_page_jump(" 3 ", 4), Some(2));
@@ -6830,21 +6674,21 @@ mod tests {
             view.update(cx, |app, cx| {
                 app.settings.app_id = "app-test".into();
                 app.settings.private_key = "unused-in-this-test".into();
-                app.netease_session.device_id = "ncmcli_0123456789abcdef01234567".into();
+                app.auth.netease.device_id = "ncmcli_0123456789abcdef01234567".into();
                 assert!(!app.netease_signed_in());
 
-                app.qr_seq = 1;
-                app.qr_login = Some(QrLoginUi {
+                app.auth.set_qr_seq(1);
+                app.auth.set_qr_login(Some(QrLoginUi {
                     url: Some("https://163cn.tv/test".into()),
                     status: QrStatus::Starting,
-                });
+                }));
 
                 assert!(app.apply_qr_poll(1, &Ok(QrPoll::Waiting)));
-                assert_eq!(app.qr_login.as_ref().unwrap().status, QrStatus::Waiting);
+                assert_eq!(app.auth.login_ui().unwrap().status, QrStatus::Waiting);
                 assert!(app.status.as_ref().unwrap().text.contains("Waiting for scan"));
 
                 assert!(app.apply_qr_poll(1, &Ok(QrPoll::Scanned)));
-                assert_eq!(app.qr_login.as_ref().unwrap().status, QrStatus::Scanned);
+                assert_eq!(app.auth.login_ui().unwrap().status, QrStatus::Scanned);
                 assert!(app.status.as_ref().unwrap().text.contains("Scanned"));
 
                 // A stale poll task must not modify the dialog or session.
@@ -6854,50 +6698,53 @@ mod tests {
                     expires_at_ms: netease::now_ms() + 3_600_000,
                 };
                 assert!(!app.apply_qr_poll(0, &Ok(QrPoll::Confirmed(tokens.clone()))));
-                assert!(app.qr_login.is_some());
+                assert!(app.auth.login_ui().is_some());
                 assert!(!app.netease_signed_in());
 
                 // Confirm: session is stored, overlay closes, status reports success.
                 assert!(!app.apply_qr_poll(1, &Ok(QrPoll::Confirmed(tokens))));
-                assert!(app.qr_login.is_none());
+                assert!(app.auth.login_ui().is_none());
                 assert!(app.netease_signed_in());
-                assert_eq!(app.netease_session.app_id, "app-test");
-                assert_eq!(app.netease_session.access_token, "user-token");
-                assert_eq!(app.netease_session.refresh_token, "user-refresh");
-                assert_eq!(app.netease_session.device_id, "ncmcli_0123456789abcdef01234567");
+                assert_eq!(app.auth.netease.app_id, "app-test");
+                assert_eq!(app.auth.netease.access_token, "user-token");
+                assert_eq!(app.auth.netease.refresh_token, "user-refresh");
+                assert_eq!(app.auth.netease.device_id, "ncmcli_0123456789abcdef01234567");
                 let status = app.status.as_ref().unwrap();
                 assert_eq!(status.kind, StatusKind::Success);
                 assert!(status.text.contains("Signed in to NetEase Cloud Music"), "{}", status.text);
 
                 // Expired QR code stops polling and offers a retry.
-                app.qr_seq = 2;
-                app.qr_login = Some(QrLoginUi {
+                app.auth.set_qr_seq(2);
+                app.auth.set_qr_login(Some(QrLoginUi {
                     url: Some("https://163cn.tv/test".into()),
                     status: QrStatus::Waiting,
-                });
+                }));
                 assert!(!app.apply_qr_poll(2, &Ok(QrPoll::Expired)));
-                assert_eq!(app.qr_login.as_ref().unwrap().status, QrStatus::Expired);
+                assert_eq!(app.auth.login_ui().unwrap().status, QrStatus::Expired);
 
                 // API login-required errors surface as a localized failure.
-                app.qr_seq = 3;
-                app.qr_login = Some(QrLoginUi { url: None, status: QrStatus::Starting });
+                app.auth.set_qr_seq(3);
+                app.auth.set_qr_login(Some(QrLoginUi { url: None, status: QrStatus::Starting }));
                 assert!(!app.apply_qr_poll(3, &Err(NeteaseError::LoginRequired)));
-                match &app.qr_login.as_ref().unwrap().status {
-                    QrStatus::Failed(message) => assert!(message.contains("Sign in to NetEase"), "{message}"),
+                match &app.auth.login_ui().unwrap().status {
+                    QrStatus::Failed(error) => {
+                        let message = app.texts().source_error(error);
+                        assert!(message.contains("Sign in to NetEase"), "{message}");
+                    }
                     other => panic!("unexpected status: {other:?}"),
                 }
 
                 // Closing invalidates in-flight tasks.
-                let before = app.qr_seq;
+                let before = app.auth.qr_seq();
                 app.close_qr_login(cx);
-                assert!(app.qr_login.is_none());
-                assert_eq!(app.qr_seq, before + 1);
+                assert!(app.auth.login_ui().is_none());
+                assert_eq!(app.auth.qr_seq(), before + 1);
 
                 // Signing out clears the token but keeps the device ID.
                 app.logout_netease(cx);
                 assert!(!app.netease_signed_in());
-                assert!(app.netease_session.access_token.is_empty());
-                assert_eq!(app.netease_session.device_id, "ncmcli_0123456789abcdef01234567");
+                assert!(app.auth.netease.access_token.is_empty());
+                assert_eq!(app.auth.netease.device_id, "ncmcli_0123456789abcdef01234567");
             });
         })
         .unwrap();
@@ -6917,9 +6764,10 @@ mod tests {
                 app.settings.app_id.clear();
                 app.settings.private_key.clear();
                 app.start_qr_login(window, cx);
-                let ui = app.qr_login.as_ref().expect("dialog shown");
+                let ui = app.auth.login_ui().expect("dialog shown");
                 match &ui.status {
-                    QrStatus::Failed(message) => {
+                    QrStatus::Failed(error) => {
+                        let message = app.texts().source_error(error);
                         assert!(message.contains("NetEase credentials are not configured"), "{message}");
                         assert!(message.contains("TAG_TUNE_NETEASE_APP_ID"), "{message}");
                     }
@@ -6932,9 +6780,10 @@ mod tests {
                 app.settings.app_id = "app-test".into();
                 app.settings.private_key = "not-a-key".into();
                 app.start_qr_login(window, cx);
-                let ui = app.qr_login.as_ref().expect("dialog shown");
+                let ui = app.auth.login_ui().expect("dialog shown");
                 match &ui.status {
-                    QrStatus::Failed(message) => {
+                    QrStatus::Failed(error) => {
+                        let message = app.texts().source_error(error);
                         assert!(message.contains("网易云配置有误"), "{message}")
                     }
                     other => panic!("unexpected status: {other:?}"),
@@ -6944,7 +6793,7 @@ mod tests {
             assert!(window.find("netease-login-retry").bounds().size.width > px(0.));
             assert!(window.find("netease-login-cancel").bounds().size.width > px(0.));
             window.click("netease-login-cancel", cx);
-            assert!(view.read_with(cx, |app, _| app.qr_login.is_none()));
+            assert!(view.read_with(cx, |app, _| app.auth.login_ui().is_none()));
         })
         .unwrap();
     }
@@ -6960,12 +6809,12 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             view.update(cx, |app, cx| {
                 app.install_track(demo_track(), window, cx);
-                app.settings.lookup_source = LookupSource::Netease;
-                app.qr_seq = 1;
-                app.qr_login = Some(QrLoginUi {
+                app.settings.lookup_source = SourceId::new("netease");
+                app.auth.set_qr_seq(1);
+                app.auth.set_qr_login(Some(QrLoginUi {
                     url: Some("https://163cn.tv/test".into()),
                     status: QrStatus::Waiting,
-                });
+                }));
             });
             window.render_frame(cx);
             assert!(window.find("netease-login-x").bounds().size.width > px(0.));
@@ -6973,14 +6822,14 @@ mod tests {
 
             // Expired: the QR matrix is replaced by a message and a refresh button.
             view.update(cx, |app, _| {
-                app.qr_login.as_mut().unwrap().status = QrStatus::Expired;
+                app.auth.login_ui_mut().unwrap().status = QrStatus::Expired;
             });
             window.render_frame(cx);
             assert!(window.find("netease-login-retry").bounds().size.width > px(0.));
 
             // Close via the X button (stops polling).
             window.click("netease-login-x", cx);
-            assert!(view.read_with(cx, |app, _| app.qr_login.is_none()));
+            assert!(view.read_with(cx, |app, _| app.auth.login_ui().is_none()));
         })
         .unwrap();
     }

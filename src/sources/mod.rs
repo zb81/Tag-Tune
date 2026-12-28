@@ -13,5 +13,5 @@ pub use model::{
     AuthKind, LookupOutcome, LyricCandidate, LyricQuery, MetadataCandidate, MetadataQuery,
     MetadataSearchPage, PageRequest, SourceCapabilities, SourceDescriptor, SourceIcon, SourceId,
 };
-pub use provider::{AuthSnapshot, LyricProvider, MetadataProvider, ProviderContext};
-pub use registry::{SourceEntry, SourceRegistry};
+pub use provider::{AuthSnapshot, ProviderContext};
+pub use registry::SourceRegistry;

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::sources::{SourceId, SourceRegistry};
+
 /// Environment variable / `.env` key for the NetEase Open Platform AppID.
 #[cfg_attr(test, allow(dead_code))]
 pub const NETEASE_APP_ID_ENV: &str = "TAG_TUNE_NETEASE_APP_ID";
@@ -212,26 +214,8 @@ impl ColorTheme {
     }
 }
 
-/// Metadata source used by auto-fill in the editor.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LookupSource {
-    #[default]
-    MusicBrainz,
-    Netease,
-}
-
-/// Lyric lookup source selected in the editor's lyrics bar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LyricsSource {
-    #[default]
-    Lrclib,
-    Netease,
-}
-
 /// Persisted user settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub size: UiSize,
@@ -239,10 +223,10 @@ pub struct Settings {
     pub appearance: AppearancePreference,
     /// Color theme family (Default or one of the bundled gpui-component themes).
     pub theme: ColorTheme,
-    /// Last selected metadata source (MusicBrainz or NetEase Cloud Music).
-    pub lookup_source: LookupSource,
-    /// Last selected lyric source (NetEase Cloud Music or LRCLIB).
-    pub lyrics_source: LyricsSource,
+    /// Last selected metadata source ID, e.g. `"musicbrainz"` or `"netease"`.
+    pub lookup_source: SourceId,
+    /// Last selected lyric source ID, e.g. `"lrclib"` or `"netease"`.
+    pub lyrics_source: SourceId,
     /// NetEase Cloud Music Open Platform AppID. Normally configured by manually editing
     /// `settings.json` or via `TAG_TUNE_NETEASE_APP_ID`; it is no longer shown in the UI.
     pub app_id: String,
@@ -251,7 +235,33 @@ pub struct Settings {
     pub private_key: String,
 }
 
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            size: UiSize::default(),
+            language: LanguagePreference::default(),
+            appearance: AppearancePreference::default(),
+            theme: ColorTheme::default(),
+            lookup_source: SourceRegistry::default_metadata(),
+            lyrics_source: SourceRegistry::default_lyrics(),
+            app_id: String::new(),
+            private_key: String::new(),
+        }
+    }
+}
+
 impl Settings {
+    /// Replaces source IDs that are unknown or do not support their selected use with the
+    /// registry's default for that use. Returns true when a value changed.
+    pub fn normalize_sources(&mut self, registry: &SourceRegistry) -> bool {
+        let metadata = registry.resolve_metadata_source(&self.lookup_source);
+        let lyrics = registry.resolve_lyrics_source(&self.lyrics_source);
+        let changed = metadata != self.lookup_source || lyrics != self.lyrics_source;
+        self.lookup_source = metadata;
+        self.lyrics_source = lyrics;
+        changed
+    }
+
     /// Loads settings from the user config file, falling back to defaults.
     pub fn load() -> Self {
         let path = Self::config_path();
@@ -480,7 +490,8 @@ mod tests {
         assert_eq!(settings.language, LanguagePreference::System);
         assert_eq!(settings.appearance, AppearancePreference::System);
         assert_eq!(settings.theme, ColorTheme::Default);
-        assert_eq!(settings.lookup_source, LookupSource::MusicBrainz);
+        assert_eq!(settings.lookup_source, SourceId::new("musicbrainz"));
+        assert_eq!(settings.lyrics_source, SourceId::new("lrclib"));
         assert_eq!(settings.app_id, "");
         assert_eq!(settings.private_key, "");
         assert_eq!(settings.size.font_size(), 14.0);
@@ -656,8 +667,8 @@ mod tests {
             language: LanguagePreference::Zh,
             appearance: AppearancePreference::Light,
             theme: ColorTheme::Gruvbox,
-            lookup_source: LookupSource::Netease,
-            lyrics_source: LyricsSource::Lrclib,
+            lookup_source: SourceId::new("netease"),
+            lyrics_source: SourceId::new("lrclib"),
             app_id: "app-id-123".into(),
             private_key: "private-key-data".into(),
         };
@@ -709,9 +720,29 @@ mod tests {
         assert_eq!(loaded.language, LanguagePreference::System);
         assert_eq!(loaded.appearance, AppearancePreference::System);
         assert_eq!(loaded.theme, ColorTheme::Default);
-        assert_eq!(loaded.lookup_source, LookupSource::MusicBrainz);
-        assert_eq!(loaded.lyrics_source, LyricsSource::Lrclib);
+        assert_eq!(loaded.lookup_source, SourceId::new("musicbrainz"));
+        assert_eq!(loaded.lyrics_source, SourceId::new("lrclib"));
         assert_eq!(loaded.app_id, "");
+
+        // Unknown or wrong-capability source IDs are normalized to per-use defaults.
+        let registry = SourceRegistry::builtin();
+        let mut wrong = Settings {
+            lookup_source: SourceId::new("lrclib"),
+            lyrics_source: SourceId::new("musicbrainz"),
+            ..Settings::default()
+        };
+        assert!(wrong.normalize_sources(&registry));
+        assert_eq!(wrong.lookup_source, SourceId::new("musicbrainz"));
+        assert_eq!(wrong.lyrics_source, SourceId::new("lrclib"));
+        assert!(!wrong.normalize_sources(&registry));
+        let mut unknown = Settings {
+            lookup_source: SourceId::new("unknown"),
+            lyrics_source: SourceId::new("unknown"),
+            ..Settings::default()
+        };
+        assert!(unknown.normalize_sources(&registry));
+        assert_eq!(unknown.lookup_source, SourceId::new("musicbrainz"));
+        assert_eq!(unknown.lyrics_source, SourceId::new("lrclib"));
         assert_eq!(loaded.private_key, "");
 
         // Existing "medium/english/dark" settings from older versions still load unchanged.

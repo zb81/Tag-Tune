@@ -32,6 +32,7 @@ const MB_RECORDING_API: &str = "https://musicbrainz.org/ws/2/recording";
 const COVER_ART_API: &str = "https://coverartarchive.org/release";
 
 /// Number of recordings requested per page (`limit` query parameter and picker page size).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const SEARCH_PAGE_SIZE: u32 = 10;
 /// MusicBrainz accepts at most 100 results per search request.
 const MAX_SEARCH_LIMIT: u32 = 100;

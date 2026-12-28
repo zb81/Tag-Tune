@@ -6,9 +6,13 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
+use crate::auth::{AuthStatus, QrStatus};
+#[cfg(test)]
 use crate::lrclib::LrclibError;
+#[cfg(test)]
 use crate::netease::NeteaseError;
-use crate::settings::{ColorTheme, Language, LanguagePreference, LookupSource};
+use crate::settings::{ColorTheme, Language, LanguagePreference};
+use crate::sources::{SourceError, SourceErrorKind, SourceId};
 
 /// Cache of OpenCC-converted Traditional Chinese UI strings. Each unique Simplified literal is
 /// converted once; converted strings are interned for the lifetime of the process.
@@ -214,12 +218,15 @@ impl Texts {
     pub fn ne_searching(self) -> &'static str {
         self.pick("Searching NetEase…", "正在搜索网易云…")
     }
+    #[cfg(test)]
     pub fn source_musicbrainz(self) -> &'static str {
         "MusicBrainz"
     }
+    #[cfg(test)]
     pub fn source_netease(self) -> &'static str {
         self.pick("NetEase", "网易云")
     }
+    #[cfg(test)]
     pub fn source_lrclib(self) -> &'static str {
         "LRCLIB"
     }
@@ -536,6 +543,210 @@ impl Texts {
             }
         }
     }
+    // ---- Generic source registry labels ----
+    pub fn source_short_name(self, source: &SourceId) -> String {
+        match source.as_str() {
+            "musicbrainz" => "MusicBrainz".to_string(),
+            "netease" => self.pick("NetEase", "网易云").to_string(),
+            "lrclib" => "LRCLIB".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    pub fn source_name(self, source: &SourceId) -> String {
+        match source.as_str() {
+            "musicbrainz" => "MusicBrainz".to_string(),
+            "netease" => self.pick("NetEase Cloud Music", "网易云音乐").to_string(),
+            "lrclib" => "LRCLIB".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    pub fn source_metadata_title(self, source: &SourceId) -> String {
+        match source.as_str() {
+            "musicbrainz" => self.mb_title().to_string(),
+            "netease" => self.ne_title().to_string(),
+            _ => self.localized(format!("Auto-fill from {}", self.source_name(source))),
+        }
+    }
+
+    pub fn source_metadata_hint(self, source: &SourceId) -> String {
+        match source.as_str() {
+            "musicbrainz" => self.mb_hint().to_string(),
+            "netease" => self.ne_hint().to_string(),
+            _ => self.source_name(source),
+        }
+    }
+
+    pub fn source_metadata_search_label(self, source: &SourceId, pending: bool) -> String {
+        match source.as_str() {
+            "musicbrainz" => {
+                if pending { self.mb_searching() } else { self.mb_search() }.to_string()
+            }
+            "netease" => {
+                if pending { self.ne_searching() } else { self.ne_search() }.to_string()
+            }
+            _ => {
+                if pending {
+                    self.localized(format!("Searching {}…", self.source_name(source)))
+                } else {
+                    self.localized(format!("Search {}", self.source_name(source)))
+                }
+            }
+        }
+    }
+
+    pub fn source_lyrics_title(self, source: &SourceId) -> String {
+        match source.as_str() {
+            "lrclib" => self.lyrics_lrclib_title().to_string(),
+            "netease" => self.lyrics_netease_title().to_string(),
+            _ => self.localized(format!("Lyrics from {}", self.source_name(source))),
+        }
+    }
+
+    pub fn source_lyrics_hint(self, source: &SourceId) -> String {
+        match source.as_str() {
+            "lrclib" => self.lyrics_lrclib_hint().to_string(),
+            "netease" => self.lyrics_netease_hint().to_string(),
+            _ => self.source_name(source),
+        }
+    }
+
+    pub fn auth_status_label(self, source: &SourceId, status: &AuthStatus) -> String {
+        match status {
+            AuthStatus::NotRequired => String::new(),
+            AuthStatus::MissingConfig => match source.as_str() {
+                "netease" => self.netease_credentials_short().to_string(),
+                _ => self.localized(format!("{} not configured", self.source_name(source))),
+            },
+            AuthStatus::Ready => match source.as_str() {
+                "netease" => self.netease_signed_in_short().to_string(),
+                _ => self.localized(format!("{} signed in", self.source_name(source))),
+            },
+            AuthStatus::NeedsLogin => match source.as_str() {
+                "netease" => self.netease_signed_out_short().to_string(),
+                _ => self.localized(format!("{} not signed in", self.source_name(source))),
+            },
+            AuthStatus::Failed { kind } => self.source_error(&SourceError::new(
+                source.clone(),
+                kind.clone(),
+            )),
+        }
+    }
+
+    pub fn qr_status_label(self, status: &QrStatus) -> String {
+        match status {
+            QrStatus::Starting => self.netease_qr_starting().to_string(),
+            QrStatus::Waiting => self.netease_qr_waiting().to_string(),
+            QrStatus::Scanned => self.netease_qr_scanned().to_string(),
+            QrStatus::Expired => self.netease_qr_expired().to_string(),
+            QrStatus::Failed(error) => self.source_error(error),
+        }
+    }
+
+    pub fn source_error(self, error: &SourceError) -> String {
+        let source = self.source_name(&error.source);
+        match &error.kind {
+            SourceErrorKind::MissingConfig => {
+                if error.source.as_str() == "netease" && error.detail.trim().is_empty() {
+                    self.netease_credentials_missing().to_string()
+                } else if error.detail.trim().is_empty() {
+                    self.localized(format!("{source} is not configured."))
+                } else if error.source.as_str() == "netease" {
+                    match self.lang {
+                        Language::En => format!("NetEase configuration error: {}", error.detail),
+                        Language::Zh | Language::ZhHant => {
+                            self.localized(format!("网易云配置有误：{}", error.detail))
+                        }
+                    }
+                } else {
+                    self.localized(format!("{source} is not configured: {}", error.detail))
+                }
+            }
+            SourceErrorKind::LoginRequired => {
+                if error.source.as_str() == "netease" {
+                    self.netease_login_required().to_string()
+                } else {
+                    self.localized(format!("Sign in to {source} before searching."))
+                }
+            }
+            SourceErrorKind::NotAuthorized => {
+                let detail = if error.detail.is_empty() { "unknown".to_string() } else { error.detail.clone() };
+                match self.lang {
+                    Language::En => format!("This {source} app is not authorized for the API: {detail}"),
+                    Language::Zh | Language::ZhHant => {
+                        self.localized(format!("当前{source}应用未获接口授权：{detail}"))
+                    }
+                }
+            }
+            SourceErrorKind::RateLimited => match self.lang {
+                Language::En => format!("{source} rate limit reached. Wait a moment and try again."),
+                Language::Zh | Language::ZhHant => {
+                    self.localized(format!("{source} 请求过于频繁，请稍后重试。"))
+                }
+            },
+            SourceErrorKind::Http(code) => match self.lang {
+                Language::En => format!("{source} request failed (HTTP {code})."),
+                Language::Zh | Language::ZhHant => {
+                    self.localized(format!("{source} 请求失败（HTTP {code}）。"))
+                }
+            },
+            SourceErrorKind::Network => match self.lang {
+                Language::En => format!("Network error contacting {source}: {}", error.detail),
+                Language::Zh | Language::ZhHant => {
+                    self.localized(format!("连接{source}失败：{}", error.detail))
+                }
+            },
+            SourceErrorKind::InvalidResponse => match self.lang {
+                Language::En => format!("Unexpected {source} response: {}", error.detail),
+                Language::Zh | Language::ZhHant => {
+                    self.localized(format!("{source} 返回了无法解析的数据：{}", error.detail))
+                }
+            },
+            SourceErrorKind::NoMatch => {
+                if error.source.as_str() == "netease" {
+                    match self.lang {
+                        Language::En => error.detail.clone(),
+                        Language::Zh | Language::ZhHant => self.localized(
+                            "网易云音乐没有找到匹配的歌曲，请检查歌曲名和歌手后重试。".to_string(),
+                        ),
+                    }
+                } else if error.detail.is_empty() {
+                    self.localized(format!("No match found on {source}."))
+                } else {
+                    error.detail.clone()
+                }
+            }
+            SourceErrorKind::InvalidQuery => {
+                if error.detail.is_empty() {
+                    self.localized("Check the song title and artist and try again.".to_string())
+                } else {
+                    error.detail.clone()
+                }
+            }
+            SourceErrorKind::InvalidCandidate => {
+                self.localized(format!("The selected {source} match could not be resolved."))
+            }
+            SourceErrorKind::Unsupported => {
+                self.localized(format!("{source} does not support this operation."))
+            }
+            SourceErrorKind::Other => {
+                if error.source.as_str() == "netease" && !error.detail.is_empty() {
+                    match self.lang {
+                        Language::En => format!("NetEase API error: {}", error.detail),
+                        Language::Zh | Language::ZhHant => {
+                            self.localized(format!("网易云接口错误：{}", error.detail))
+                        }
+                    }
+                } else if error.detail.is_empty() {
+                    source
+                } else {
+                    self.localized(format!("{source}: {}", error.detail))
+                }
+            }
+        }
+    }
+
     // ---- Lyrics lookup (NetEase Cloud Music / LRCLIB) ----
     pub fn lyrics_netease_title(self) -> &'static str {
         self.pick("Lyrics from NetEase Cloud Music", "从网易云音乐查询歌词")
@@ -662,6 +873,7 @@ impl Texts {
     pub fn lyrics_source_lrclib(self) -> &'static str {
         "LRCLIB"
     }
+    #[cfg(test)]
     pub fn lyrics_source_netease(self) -> &'static str {
         self.pick("NetEase Cloud Music", "网易云音乐")
     }
@@ -693,6 +905,7 @@ impl Texts {
         self.pick("Lyrics selection cancelled.", "已取消选择歌词。")
     }
     /// Localized error text for an LRCLIB request failure.
+    #[cfg(test)]
     pub fn lrclib_error(self, err: &LrclibError) -> String {
         match err {
             LrclibError::EmptyQuery => self.lyrics_missing_title().to_string(),
@@ -841,25 +1054,21 @@ impl Texts {
             }
         }
     }
-    pub fn lookup_needs_file(self, source: LookupSource) -> String {
-        match source {
-            LookupSource::MusicBrainz => match self.lang {
-                Language::En => "Open an audio file before searching MusicBrainz.".to_string(),
-                Language::Zh | Language::ZhHant => {
-                    self.localized("请先打开音频文件，再搜索 MusicBrainz。".to_string())
-                }
-            },
-            LookupSource::Netease => match self.lang {
-                Language::En => {
-                    "Open an audio file before searching NetEase Cloud Music.".to_string()
-                }
-                Language::Zh | Language::ZhHant => {
-                    self.localized("请先打开音频文件，再搜索网易云音乐。".to_string())
-                }
-            },
+    pub fn lookup_needs_file(self, source: &SourceId) -> String {
+        let name = self.source_name(source);
+        match self.lang {
+            Language::En => format!("Open an audio file before searching {name}."),
+            Language::Zh | Language::ZhHant => {
+                self.localized(format!("请先打开音频文件，再搜索{name}。"))
+            }
         }
     }
-    pub fn lookup_missing_fields(self, source: LookupSource, title_missing: bool, artist_missing: bool) -> String {
+    pub fn lookup_missing_fields(
+        self,
+        source: &SourceId,
+        title_missing: bool,
+        artist_missing: bool,
+    ) -> String {
         let missing = match self.lang {
             Language::En => match (title_missing, artist_missing) {
                 (true, true) => "song title and artist",
@@ -872,12 +1081,7 @@ impl Texts {
                 _ => "歌手",
             },
         };
-        let source_name = match (self.lang, source) {
-            (Language::En, LookupSource::MusicBrainz) => "MusicBrainz",
-            (Language::En, LookupSource::Netease) => "NetEase Cloud Music",
-            (Language::Zh | Language::ZhHant, LookupSource::MusicBrainz) => "MusicBrainz",
-            (Language::Zh | Language::ZhHant, LookupSource::Netease) => "网易云音乐",
-        };
+        let source_name = self.source_name(source);
         match self.lang {
             Language::En => format!(
                 "This file has no {missing}. Type it into the field(s) below, then search {source_name} again."
@@ -887,19 +1091,12 @@ impl Texts {
             )),
         }
     }
-    pub fn searching(self, source: LookupSource, title: &str, artist: &str) -> String {
-        match (self.lang, source) {
-            (Language::En, LookupSource::MusicBrainz) => {
-                format!("Searching MusicBrainz for “{title}” by {artist}…")
-            }
-            (Language::Zh | Language::ZhHant, LookupSource::MusicBrainz) => {
-                self.localized(format!("正在 MusicBrainz 搜索“{title}” - {artist}…"))
-            }
-            (Language::En, LookupSource::Netease) => {
-                format!("Searching NetEase Cloud Music for “{title}” by {artist}…")
-            }
-            (Language::Zh | Language::ZhHant, LookupSource::Netease) => {
-                self.localized(format!("正在网易云音乐搜索“{title}” - {artist}…"))
+    pub fn searching(self, source: &SourceId, title: &str, artist: &str) -> String {
+        let name = self.source_name(source);
+        match self.lang {
+            Language::En => format!("Searching {name} for “{title}” by {artist}…"),
+            Language::Zh | Language::ZhHant => {
+                self.localized(format!("正在{name}搜索“{title}” - {artist}…"))
             }
         }
     }
@@ -1004,6 +1201,7 @@ impl Texts {
     }
 
     /// Localized error text for a NetEase request failure.
+    #[cfg(test)]
     pub fn netease_error(self, err: &NeteaseError) -> String {
         match err {
             NeteaseError::LoginRequired => self.netease_login_required().to_string(),
@@ -1183,6 +1381,25 @@ mod tests {
         assert_eq!(zh.lyrics_match_album(), "专辑匹配");
         assert_eq!(en.lyrics_match_duration(), "Duration match");
         assert_eq!(zh.lyrics_match_duration(), "时长匹配");
+        let netease = SourceId::new("netease");
+        for status in [
+            AuthStatus::MissingConfig,
+            AuthStatus::NeedsLogin,
+            AuthStatus::Ready,
+        ] {
+            let en_label = en.auth_status_label(&netease, &status);
+            let zh_label = zh.auth_status_label(&netease, &status);
+            assert_ne!(en_label, zh_label, "{status:?}");
+            assert_eq!(
+                Language::ZhHant.texts().auth_status_label(&netease, &status),
+                crate::chinese::to_traditional(&zh_label)
+            );
+        }
+        assert_eq!(en.qr_status_label(&QrStatus::Waiting), "Waiting for scan…");
+        assert_eq!(zh.qr_status_label(&QrStatus::Waiting), "等待扫码…");
+        assert_eq!(Language::ZhHant.texts().qr_status_label(&QrStatus::Expired), "二維碼已過期。");
+        assert_eq!(en.source_name(&SourceId::new("custom")), "custom");
+        assert_eq!(en.auth_status_label(&SourceId::new("lrclib"), &AuthStatus::NotRequired), "");
         assert_eq!(en.language_system(), "Follow system");
         assert_eq!(zh.language_system(), "跟随系统");
         assert_eq!(en.appearance_system(), "Follow system");
@@ -1241,12 +1458,12 @@ mod tests {
         let login_hant = hant.netease_error(&NeteaseError::LoginRequired);
         assert!(login_hant.contains("掃碼") && login_hant.contains("網易雲音樂"), "{login_hant}");
 
-        assert!(en.lookup_needs_file(LookupSource::Netease).contains("NetEase Cloud Music"));
-        assert!(zh.lookup_needs_file(LookupSource::Netease).contains("网易云音乐"));
-        assert!(en.lookup_missing_fields(LookupSource::Netease, true, true).contains("NetEase Cloud Music"));
-        assert!(zh.lookup_missing_fields(LookupSource::Netease, false, true).contains("歌手"));
-        assert!(en.searching(LookupSource::Netease, "乌鸦", "许嵩").contains("NetEase Cloud Music"));
-        assert!(zh.searching(LookupSource::Netease, "乌鸦", "许嵩").contains("网易云音乐"));
+        assert!(en.lookup_needs_file(&SourceId::new("netease")).contains("NetEase Cloud Music"));
+        assert!(zh.lookup_needs_file(&SourceId::new("netease")).contains("网易云音乐"));
+        assert!(en.lookup_missing_fields(&SourceId::new("netease"), true, true).contains("NetEase Cloud Music"));
+        assert!(zh.lookup_missing_fields(&SourceId::new("netease"), false, true).contains("歌手"));
+        assert!(en.searching(&SourceId::new("netease"), "乌鸦", "许嵩").contains("NetEase Cloud Music"));
+        assert!(zh.searching(&SourceId::new("netease"), "乌鸦", "许嵩").contains("网易云音乐"));
 
         let api = NeteaseError::Api { code: 1402, message: "非法sign参数".into() };
         assert!(en.netease_error(&api).contains("(1402)"));

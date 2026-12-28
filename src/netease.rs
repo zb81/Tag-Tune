@@ -51,6 +51,7 @@ const APP_VERSION: &str = "0.1.7";
 const SIGN_TYPE: &str = "RSA_SHA256";
 
 /// Number of NetEase candidates requested per page (`bizContent.limit`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub const SEARCH_PAGE_SIZE: u32 = 10;
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_COVER_BYTES: usize = 12 * 1024 * 1024;
@@ -110,6 +111,7 @@ pub struct NeteaseCandidate {
 impl NeteaseCandidate {
     /// Mutable access to the metadata outcome, used by the UI to apply Simplified/Traditional
     /// Chinese conversion before showing or resolving the candidate.
+    #[allow(dead_code)]
     pub fn outcome_mut(&mut self) -> &mut LookupOutcome {
         &mut self.outcome
     }

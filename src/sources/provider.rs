@@ -23,6 +23,7 @@ pub struct ProviderContext {
 }
 
 pub trait MetadataProvider: Send + Sync {
+    #[allow(dead_code)]
     fn descriptor(&self) -> &SourceDescriptor;
 
     fn validate(&self, ctx: &ProviderContext, query: &MetadataQuery) -> Result<(), SourceError>;
@@ -48,6 +49,7 @@ pub trait MetadataProvider: Send + Sync {
 }
 
 pub trait LyricProvider: Send + Sync {
+    #[allow(dead_code)]
     fn descriptor(&self) -> &SourceDescriptor;
 
     fn validate(&self, ctx: &ProviderContext, query: &LyricQuery) -> Result<(), SourceError>;

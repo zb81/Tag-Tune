@@ -5,7 +5,7 @@ use super::{
     LyricCandidate, LyricQuery, SourceCapabilities, SourceDescriptor, SourceError,
     SourceErrorKind, SourceIcon, SourceId,
 };
-use crate::lrclib::{LrclibError, USER_AGENT};
+use crate::lrclib::LrclibError;
 
 pub struct LrclibProvider;
 
@@ -125,6 +125,5 @@ mod tests {
         assert_eq!(net.detail, "x");
         let invalid = map_lrclib_error(&source, LrclibError::InvalidResponse("bad".into()));
         assert_eq!(invalid.kind, SourceErrorKind::InvalidResponse);
-        let _ = USER_AGENT;
     }
 }

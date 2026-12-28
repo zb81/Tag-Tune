@@ -92,6 +92,16 @@ pub struct MetadataCandidate {
     pub payload: Arc<dyn Any + Send + Sync>,
 }
 
+impl MetadataCandidate {
+    pub fn outcome(&self) -> &LookupOutcome {
+        &self.outcome
+    }
+
+    pub fn outcome_mut(&mut self) -> &mut LookupOutcome {
+        &mut self.outcome
+    }
+}
+
 impl fmt::Debug for MetadataCandidate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetadataCandidate")
@@ -167,7 +177,9 @@ pub struct PageRequest {
 pub struct MetadataSearchPage {
     pub candidates: Vec<MetadataCandidate>,
     pub total: usize,
+    #[allow(dead_code)]
     pub page: usize,
+    #[allow(dead_code)]
     pub page_size: u32,
 }
 
