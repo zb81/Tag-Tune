@@ -2542,6 +2542,10 @@ impl TagTuneApp {
                             .bg(theme.accent)
                             .child(
                                 Label::new(badge_label)
+                                    .id(SharedString::from(format!(
+                                        "{}-bar-badge",
+                                        kind.id_prefix()
+                                    )))
                                     .text_size(px(11. * s))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme.accent_foreground),
@@ -2550,6 +2554,7 @@ impl TagTuneApp {
                     .child(
                         div().flex_1().min_w_0().child(
                             Label::new(title)
+                                .id(SharedString::from(format!("{}-bar-title", kind.id_prefix())))
                                 .text_size(px(13. * s))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(fg),
@@ -2568,7 +2573,13 @@ impl TagTuneApp {
                             })),
                     ),
             )
-            .child(Label::new(hint).w_full().text_size(px(12. * s)).text_color(muted))
+            .child(
+                Label::new(hint)
+                    .id(SharedString::from(format!("{}-bar-hint", kind.id_prefix())))
+                    .w_full()
+                    .text_size(px(12. * s))
+                    .text_color(muted),
+            )
             .child(controls)
     }
 
