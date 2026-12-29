@@ -9,7 +9,7 @@
 ; installation directory.
 
 #define MyAppName "Tag Tune"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #define MyAppExeName "tag-tune.exe"
 #define MyAppPublisher "Zhu Bei"
 
@@ -20,7 +20,7 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppCopyright=Copyright (c) 2026 Zhu Bei
-VersionInfoVersion=0.2.0.0
+VersionInfoVersion=0.2.1.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoCopyright=Copyright (c) 2026 Zhu Bei
 VersionInfoDescription={#MyAppName} Setup
