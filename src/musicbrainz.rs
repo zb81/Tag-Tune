@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::tags::{detect_image_mime, CoverArt};
+use crate::tags::{CoverArt, detect_image_mime};
 
 /// MusicBrainz requires a meaningful User-Agent with application name, version and contact.
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
@@ -204,13 +204,7 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
-fn search_url_with(
-    mb_base: &str,
-    title: &str,
-    artist: &str,
-    offset: u32,
-    limit: u32,
-) -> String {
+fn search_url_with(mb_base: &str, title: &str, artist: &str, offset: u32, limit: u32) -> String {
     let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
     format!(
         "{mb_base}?query={}&fmt=json&limit={limit}&offset={offset}",
@@ -238,7 +232,10 @@ fn joined_credit(credit: &[ArtistCredit]) -> String {
     let mut out = String::new();
     for entry in credit {
         let name = if entry.name.trim().is_empty() {
-            entry.artist.as_ref().map_or("", |artist| artist.name.as_str())
+            entry
+                .artist
+                .as_ref()
+                .map_or("", |artist| artist.name.as_str())
         } else {
             entry.name.as_str()
         };
@@ -269,12 +266,17 @@ fn rank_releases(recording: &Recording) -> Vec<usize> {
         let official = i32::from(release.status.as_deref() != Some("Official"));
         let (secondary, kind) = match release.release_group.as_ref() {
             Some(group) => {
-                let secondary = i32::from(
-                    group
-                        .secondary_types
-                        .iter()
-                        .any(|kind| matches!(kind.as_str(), "Compilation" | "Live" | "Remix" | "Soundtrack" | "DJ-mix" | "Mixtape/Street")),
-                );
+                let secondary = i32::from(group.secondary_types.iter().any(|kind| {
+                    matches!(
+                        kind.as_str(),
+                        "Compilation"
+                            | "Live"
+                            | "Remix"
+                            | "Soundtrack"
+                            | "DJ-mix"
+                            | "Mixtape/Street"
+                    )
+                }));
                 let kind = match group.primary_type.as_deref() {
                     Some("Album") => 0,
                     Some("EP") => 1,
@@ -302,11 +304,13 @@ fn rank_releases(recording: &Recording) -> Vec<usize> {
 fn track_and_disc(recording: &Recording, release: &Release) -> (String, String) {
     let mut selected: Option<(&Medium, &Track)> = None;
     for medium in &release.media {
-        if let Some(track) = medium
-            .tracks
-            .iter()
-            .find(|track| !track.title.trim().is_empty() && track.title.trim().eq_ignore_ascii_case(recording.title.trim()))
-        {
+        if let Some(track) = medium.tracks.iter().find(|track| {
+            !track.title.trim().is_empty()
+                && track
+                    .title
+                    .trim()
+                    .eq_ignore_ascii_case(recording.title.trim())
+        }) {
             selected = Some((medium, track));
             break;
         }
@@ -342,7 +346,11 @@ fn track_and_disc(recording: &Recording, release: &Release) -> (String, String) 
     (track_field, disc_field)
 }
 
-fn build_candidate(recording: &Recording, release: Option<&Release>, score: u32) -> LookupCandidate {
+fn build_candidate(
+    recording: &Recording,
+    release: Option<&Release>,
+    score: u32,
+) -> LookupCandidate {
     let artist = joined_credit(&recording.artist_credit);
     let fallback_date = non_empty(recording.first_release_date.as_deref()).unwrap_or("");
     let recording_genre = pick_genre(&recording.tags).unwrap_or_default();
@@ -368,7 +376,11 @@ fn build_candidate(recording: &Recording, release: Option<&Release>, score: u32)
 
     let album_artist = {
         let credit = joined_credit(&release.artist_credit);
-        if credit.is_empty() { artist.clone() } else { credit }
+        if credit.is_empty() {
+            artist.clone()
+        } else {
+            credit
+        }
     };
     let date = non_empty(release.date.as_deref()).unwrap_or(fallback_date);
     let (track, disc) = track_and_disc(recording, release);
@@ -472,7 +484,10 @@ fn page_from_json(
 
 #[derive(Debug)]
 enum FetchError {
-    Status { code: u16, retry_after: Option<String> },
+    Status {
+        code: u16,
+        retry_after: Option<String>,
+    },
     Network(String),
 }
 
@@ -485,7 +500,12 @@ fn http_agent() -> ureq::Agent {
         .build()
 }
 
-fn fetch_once(agent: &ureq::Agent, url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>, FetchError> {
+fn fetch_once(
+    agent: &ureq::Agent,
+    url: &str,
+    accept: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, FetchError> {
     // The User-Agent header is required by the MusicBrainz web service.
     let request = agent
         .get(url)
@@ -547,21 +567,32 @@ fn fetch_with_retry(
 }
 
 fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
-    let bytes = fetch_with_retry(agent, url, "application/json", 4 * 1024 * 1024).map_err(|err| match err {
-        FetchError::Status { code: 429, .. } => {
-            "MusicBrainz rate limit reached (HTTP 429). Wait a moment and try again.".to_string()
-        }
-        FetchError::Status { code: 503, .. } => {
-            "MusicBrainz is temporarily unavailable (HTTP 503). Please try again in a moment.".to_string()
-        }
-        FetchError::Status { code, .. } => format!("MusicBrainz request failed (HTTP {code})."),
-        FetchError::Network(message) => format!("Network error contacting MusicBrainz: {message}"),
-    })?;
-    String::from_utf8(bytes).map_err(|_| "MusicBrainz returned a response that is not valid UTF-8.".to_string())
+    let bytes = fetch_with_retry(agent, url, "application/json", 4 * 1024 * 1024).map_err(
+        |err| match err {
+            FetchError::Status { code: 429, .. } => {
+                "MusicBrainz rate limit reached (HTTP 429). Wait a moment and try again."
+                    .to_string()
+            }
+            FetchError::Status { code: 503, .. } => {
+                "MusicBrainz is temporarily unavailable (HTTP 503). Please try again in a moment."
+                    .to_string()
+            }
+            FetchError::Status { code, .. } => format!("MusicBrainz request failed (HTTP {code})."),
+            FetchError::Network(message) => {
+                format!("Network error contacting MusicBrainz: {message}")
+            }
+        },
+    )?;
+    String::from_utf8(bytes)
+        .map_err(|_| "MusicBrainz returned a response that is not valid UTF-8.".to_string())
 }
 
 /// Downloads the 1200 px front cover of a release, or `Ok(None)` when the archive has none.
-fn fetch_cover(agent: &ureq::Agent, caa_base: &str, release_id: &str) -> Result<Option<Vec<u8>>, String> {
+fn fetch_cover(
+    agent: &ureq::Agent,
+    caa_base: &str,
+    release_id: &str,
+) -> Result<Option<Vec<u8>>, String> {
     let url = cover_url_with(caa_base, release_id);
     match fetch_with_retry(agent, &url, "image/*", MAX_COVER_BYTES) {
         Ok(bytes) => {
@@ -572,8 +603,12 @@ fn fetch_cover(agent: &ureq::Agent, caa_base: &str, release_id: &str) -> Result<
             }
         }
         Err(FetchError::Status { code: 404, .. }) => Ok(None),
-        Err(FetchError::Status { code, .. }) => Err(format!("Cover Art Archive request failed (HTTP {code}).")),
-        Err(FetchError::Network(message)) => Err(format!("Network error fetching cover art: {message}")),
+        Err(FetchError::Status { code, .. }) => {
+            Err(format!("Cover Art Archive request failed (HTTP {code})."))
+        }
+        Err(FetchError::Network(message)) => {
+            Err(format!("Network error fetching cover art: {message}"))
+        }
     }
 }
 
@@ -589,7 +624,9 @@ fn search_with(
     let title = title.trim();
     let artist = artist.trim();
     if title.is_empty() || artist.is_empty() {
-        return Err("Enter both the song title and the artist before searching MusicBrainz.".to_string());
+        return Err(
+            "Enter both the song title and the artist before searching MusicBrainz.".to_string(),
+        );
     }
     let url = search_url_with(mb_base, title, artist, offset, limit);
     let json = fetch_text(agent, &url)?;
@@ -609,7 +646,14 @@ pub fn search(
     offset: u32,
     limit: u32,
 ) -> Result<MusicBrainzSearchPage, String> {
-    search_with(&http_agent(), MB_RECORDING_API, title, artist, offset, limit)
+    search_with(
+        &http_agent(),
+        MB_RECORDING_API,
+        title,
+        artist,
+        offset,
+        limit,
+    )
 }
 
 fn resolve_candidate_with(
@@ -722,7 +766,13 @@ fn lookup_with(
 /// This function blocks (network I/O); call it from a background worker.
 #[cfg(test)]
 pub fn lookup(title: &str, artist: &str) -> Result<LookupOutcome, String> {
-    lookup_with(title, artist, MB_RECORDING_API, COVER_ART_API, &http_agent())
+    lookup_with(
+        title,
+        artist,
+        MB_RECORDING_API,
+        COVER_ART_API,
+        &http_agent(),
+    )
 }
 
 #[cfg(test)]
@@ -737,25 +787,53 @@ mod tests {
     use std::time::Instant;
 
     fn fixture(name: &str) -> Vec<u8> {
-        std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name)).unwrap()
+        std::fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join(name),
+        )
+        .unwrap()
     }
 
     fn logo_png() -> Vec<u8> {
-        std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets").join("TagTune.png")).unwrap()
+        std::fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join("TagTune.png"),
+        )
+        .unwrap()
     }
 
     #[test]
     fn builds_escaped_queries_and_urls() {
-        assert_eq!(build_query("乌鸦", "许嵩"), "recording:\"乌鸦\" AND artist:\"许嵩\"");
+        assert_eq!(
+            build_query("乌鸦", "许嵩"),
+            "recording:\"乌鸦\" AND artist:\"许嵩\""
+        );
         let url = search_url("乌鸦", "许嵩");
-        assert!(url.starts_with("https://musicbrainz.org/ws/2/recording?query="), "{url}");
-        assert!(url.contains("recording%3A%22%E4%B9%8C%E9%B8%A6%22%20AND%20artist%3A%22%E8%AE%B8%E5%B5%A9%22"), "{url}");
+        assert!(
+            url.starts_with("https://musicbrainz.org/ws/2/recording?query="),
+            "{url}"
+        );
+        assert!(
+            url.contains(
+                "recording%3A%22%E4%B9%8C%E9%B8%A6%22%20AND%20artist%3A%22%E8%AE%B8%E5%B5%A9%22"
+            ),
+            "{url}"
+        );
         assert!(url.ends_with("&fmt=json&limit=10&offset=0"), "{url}");
         let next = search_url_with(MB_RECORDING_API, "乌鸦", "许嵩", 20, SEARCH_PAGE_SIZE);
         assert!(next.ends_with("&fmt=json&limit=10&offset=20"), "{next}");
-        assert_eq!(build_query(" He said \"hi\" ", "A\\B"), "recording:\"He said \\\"hi\\\"\" AND artist:\"A\\\\B\"");
+        assert_eq!(
+            build_query(" He said \"hi\" ", "A\\B"),
+            "recording:\"He said \\\"hi\\\"\" AND artist:\"A\\\\B\""
+        );
         assert_eq!(percent_encode("a b&c/乌"), "a%20b%26c%2F%E4%B9%8C");
-        assert_eq!(cover_url("abc"), "https://coverartarchive.org/release/abc/front-1200");
+        assert_eq!(
+            cover_url("abc"),
+            "https://coverartarchive.org/release/abc/front-1200"
+        );
         assert_eq!(
             cover_thumbnail_url_with(COVER_ART_API, "abc"),
             "https://coverartarchive.org/release/abc/front-500"
@@ -840,7 +918,11 @@ mod tests {
 
         let page = page_from_json(json, "Song", "Artist A", 0, SEARCH_PAGE_SIZE).unwrap();
         assert_eq!(page.total, 1);
-        assert_eq!(page.candidates.len(), 1, "only the best release is a candidate");
+        assert_eq!(
+            page.candidates.len(),
+            1,
+            "only the best release is a candidate"
+        );
         let candidate = &page.candidates[0];
         assert_eq!(candidate.release_id, "album");
         let best = &candidate.outcome;
@@ -884,7 +966,14 @@ mod tests {
 
     #[test]
     fn rejects_empty_or_weak_results() {
-        let empty = page_from_json(r#"{"count": 0, "recordings": []}"#, "Song", "Artist", 0, SEARCH_PAGE_SIZE).unwrap_err();
+        let empty = page_from_json(
+            r#"{"count": 0, "recordings": []}"#,
+            "Song",
+            "Artist",
+            0,
+            SEARCH_PAGE_SIZE,
+        )
+        .unwrap_err();
         assert!(empty.contains("No MusicBrainz match found"), "{empty}");
         let weak = page_from_json(
             r#"{"recordings": [{"title": "Other", "score": 12, "artist-credit": [{"name": "X"}]}]}"#,
@@ -895,7 +984,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(weak.contains("No close MusicBrainz match"), "{weak}");
-        assert!(page_from_json("not json", "a", "b", 0, SEARCH_PAGE_SIZE).unwrap_err().contains("Unexpected MusicBrainz response"));
+        assert!(
+            page_from_json("not json", "a", "b", 0, SEARCH_PAGE_SIZE)
+                .unwrap_err()
+                .contains("Unexpected MusicBrainz response")
+        );
         // No releases still yields the recording's title/artist so those fields can be filled.
         let no_release = page_from_json(
             r#"{"count": 1, "recordings": [{"title": "Song", "score": 100, "first-release-date": "2010", "artist-credit": [{"name": "Artist"}]}]}"#,
@@ -922,7 +1015,14 @@ mod tests {
         .unwrap();
         assert_eq!(later.total, 30);
         assert_eq!(later.candidates.len(), 1);
-        let past_end = page_from_json(r#"{"count": 30, "recordings": []}"#, "Song", "Artist", 40, SEARCH_PAGE_SIZE).unwrap();
+        let past_end = page_from_json(
+            r#"{"count": 30, "recordings": []}"#,
+            "Song",
+            "Artist",
+            40,
+            SEARCH_PAGE_SIZE,
+        )
+        .unwrap();
         assert_eq!(past_end.total, 30);
         assert!(past_end.candidates.is_empty());
     }
@@ -965,16 +1065,28 @@ mod tests {
                             } else if path.contains("/release/single/front-500")
                                 || path.contains("/release/single/front-1200")
                             {
-                                write_response(&mut stream, "404 Not Found", "text/plain", b"not found");
+                                write_response(
+                                    &mut stream,
+                                    "404 Not Found",
+                                    "text/plain",
+                                    b"not found",
+                                );
                             } else if path.contains("/front-500") || path.contains("/front-1200") {
                                 write_response(&mut stream, "200 OK", "image/png", &png);
                             } else {
-                                write_response(&mut stream, "404 Not Found", "text/plain", b"not found");
+                                write_response(
+                                    &mut stream,
+                                    "404 Not Found",
+                                    "text/plain",
+                                    b"not found",
+                                );
                             }
                         });
                         server_state.handles.lock().unwrap().push(handle);
                     }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
                     Err(_) => break,
                 }
             }
@@ -1065,9 +1177,14 @@ mod tests {
         let line = request.lines().next().unwrap_or("");
         assert!(line.starts_with("GET /ws/2/recording?query="), "{line}");
         assert!(line.contains("recording%3A%22Song%22"), "{line}");
-        assert!(line.ends_with("&fmt=json&limit=10&offset=20 HTTP/1.1"), "{line}");
         assert!(
-            request.to_ascii_lowercase().contains(&format!("user-agent: {}", USER_AGENT.to_ascii_lowercase())),
+            line.ends_with("&fmt=json&limit=10&offset=20 HTTP/1.1"),
+            "{line}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains(&format!("user-agent: {}", USER_AGENT.to_ascii_lowercase())),
             "{request}"
         );
     }
@@ -1101,15 +1218,22 @@ mod tests {
         assert_eq!(requests.len(), 2, "search + cover: {requests:?}");
         for request in requests.iter() {
             let lower = request.to_ascii_lowercase();
-            assert!(lower.contains(&format!("user-agent: {}", USER_AGENT.to_ascii_lowercase())), "{request}");
+            assert!(
+                lower.contains(&format!("user-agent: {}", USER_AGENT.to_ascii_lowercase())),
+                "{request}"
+            );
         }
         let search = &requests[0];
         assert!(search.starts_with("GET /ws/2/recording?query="), "{search}");
-        assert!(search.contains("recording%3A%22%E4%B9%8C%E9%B8%A6%22"), "{search}");
+        assert!(
+            search.contains("recording%3A%22%E4%B9%8C%E9%B8%A6%22"),
+            "{search}"
+        );
         assert!(search.contains("fmt=json&limit=10&offset=0"), "{search}");
         let cover_request = &requests[1];
         assert!(
-            cover_request.starts_with("GET /release/a6d2222d-08fe-444b-b105-3c98980d9c08/front-1200"),
+            cover_request
+                .starts_with("GET /release/a6d2222d-08fe-444b-b105-3c98980d9c08/front-1200"),
             "{cover_request}"
         );
     }
@@ -1152,7 +1276,15 @@ mod tests {
 
         // Searching returns one candidate per recording using its best-ranked release, without
         // fetching cover art yet.
-        let page = search_with(&agent, &recording_url, "Song", "Artist A", 0, SEARCH_PAGE_SIZE).unwrap();
+        let page = search_with(
+            &agent,
+            &recording_url,
+            "Song",
+            "Artist A",
+            0,
+            SEARCH_PAGE_SIZE,
+        )
+        .unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.candidates.len(), 2);
         let candidates = page.candidates;
@@ -1165,7 +1297,8 @@ mod tests {
         assert_eq!(candidates[1].outcome.album, "Other Single");
 
         // Picker thumbnails use the 500 px front-500 endpoint; missing thumbnails return None.
-        let album_thumb = fetch_thumbnail_with(&agent, &caa_base, &candidates[0]).expect("album thumbnail");
+        let album_thumb =
+            fetch_thumbnail_with(&agent, &caa_base, &candidates[0]).expect("album thumbnail");
         assert_eq!(album_thumb, logo_png());
         assert!(fetch_thumbnail_with(&agent, &caa_base, &candidates[1]).is_none());
 
@@ -1187,16 +1320,34 @@ mod tests {
             "search + 2 thumbnails + 2 covers: {requests:?}"
         );
         let search_line = requests[0].lines().next().unwrap_or("");
-        assert!(search_line.starts_with("GET /ws/2/recording?query="), "{search_line}");
-        assert!(search_line.contains("fmt=json&limit=10&offset=0"), "{search_line}");
+        assert!(
+            search_line.starts_with("GET /ws/2/recording?query="),
+            "{search_line}"
+        );
+        assert!(
+            search_line.contains("fmt=json&limit=10&offset=0"),
+            "{search_line}"
+        );
         let album_thumb = requests[1].lines().next().unwrap_or("");
-        assert!(album_thumb.starts_with("GET /release/album/front-500"), "{album_thumb}");
+        assert!(
+            album_thumb.starts_with("GET /release/album/front-500"),
+            "{album_thumb}"
+        );
         let single_thumb = requests[2].lines().next().unwrap_or("");
-        assert!(single_thumb.starts_with("GET /release/single/front-500"), "{single_thumb}");
+        assert!(
+            single_thumb.starts_with("GET /release/single/front-500"),
+            "{single_thumb}"
+        );
         let album_cover = requests[3].lines().next().unwrap_or("");
-        assert!(album_cover.starts_with("GET /release/album/front-1200"), "{album_cover}");
+        assert!(
+            album_cover.starts_with("GET /release/album/front-1200"),
+            "{album_cover}"
+        );
         let single_cover = requests[4].lines().next().unwrap_or("");
-        assert!(single_cover.starts_with("GET /release/single/front-1200"), "{single_cover}");
+        assert!(
+            single_cover.starts_with("GET /release/single/front-1200"),
+            "{single_cover}"
+        );
     }
 
     #[test]
@@ -1207,7 +1358,11 @@ mod tests {
         let outcome = lookup("乌鸦", "许嵩").expect("live MusicBrainz lookup");
         assert_eq!(outcome.title, "乌鸦");
         assert_eq!(outcome.artist, "许嵩");
-        assert!(outcome.album.contains("呼吸之野"), "album: {}", outcome.album);
+        assert!(
+            outcome.album.contains("呼吸之野"),
+            "album: {}",
+            outcome.album
+        );
         assert!(outcome.year.starts_with("2021"), "year: {}", outcome.year);
         assert!(outcome.cover.is_some(), "cover: {:?}", outcome.cover_error);
     }
@@ -1247,8 +1402,16 @@ mod tests {
         assert_eq!(second.offset, SEARCH_PAGE_SIZE);
         assert_eq!(second.total, first.total);
         assert!(!second.candidates.is_empty(), "no candidates on page 2");
-        let first_ids: Vec<&str> = first.candidates.iter().map(|c| c.release_id.as_str()).collect();
-        let second_ids: Vec<&str> = second.candidates.iter().map(|c| c.release_id.as_str()).collect();
+        let first_ids: Vec<&str> = first
+            .candidates
+            .iter()
+            .map(|c| c.release_id.as_str())
+            .collect();
+        let second_ids: Vec<&str> = second
+            .candidates
+            .iter()
+            .map(|c| c.release_id.as_str())
+            .collect();
         assert_ne!(first_ids, second_ids, "page 2 repeated page 1");
         println!(
             "MusicBrainz total={} page1={} page2={}",

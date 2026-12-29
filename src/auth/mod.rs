@@ -19,7 +19,9 @@ pub enum AuthStatus {
     NeedsLogin,
     Ready,
     #[allow(dead_code)]
-    Failed { kind: SourceErrorKind },
+    Failed {
+        kind: SourceErrorKind,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -493,7 +495,10 @@ impl AuthManager {
                 if driver.has_user_token() {
                     driver.clear_user_token();
                 }
-                Err(SourceError::new(source.clone(), SourceErrorKind::LoginRequired))
+                Err(SourceError::new(
+                    source.clone(),
+                    SourceErrorKind::LoginRequired,
+                ))
             }
             AuthStatus::Failed { kind } => Err(SourceError::new(source.clone(), kind)),
         }
@@ -544,10 +549,16 @@ mod tests {
             manager.status(&SourceId::new("lrclib"), &settings),
             AuthStatus::NotRequired
         );
-        assert_eq!(manager.status(&netease_id(), &settings), AuthStatus::MissingConfig);
+        assert_eq!(
+            manager.status(&netease_id(), &settings),
+            AuthStatus::MissingConfig
+        );
         settings.app_id = "app-test".into();
         settings.private_key = "key".into();
-        assert_eq!(manager.status(&netease_id(), &settings), AuthStatus::NeedsLogin);
+        assert_eq!(
+            manager.status(&netease_id(), &settings),
+            AuthStatus::NeedsLogin
+        );
 
         let manager = AuthManager::default();
         manager.test_set_netease_session(
@@ -581,7 +592,10 @@ mod tests {
             Some(QrPollAction::Scanned)
         );
         assert_eq!(manager.login_ui().unwrap().status, QrStatus::Scanned);
-        assert_eq!(manager.apply_poll(seq - 1, Ok(AuthPollOutcome::Confirmed)), None);
+        assert_eq!(
+            manager.apply_poll(seq - 1, Ok(AuthPollOutcome::Confirmed)),
+            None
+        );
         assert!(manager.login_ui().is_some());
         assert_eq!(
             manager.apply_poll(seq, Ok(AuthPollOutcome::Confirmed)),
@@ -601,7 +615,10 @@ mod tests {
         let failed = manager
             .apply_poll(
                 seq,
-                Err(SourceError::new(netease_id(), SourceErrorKind::LoginRequired)),
+                Err(SourceError::new(
+                    netease_id(),
+                    SourceErrorKind::LoginRequired,
+                )),
             )
             .unwrap();
         assert!(matches!(
@@ -617,10 +634,14 @@ mod tests {
     fn validate_for_query_clears_expired_user_token() {
         let mut settings = Settings::default();
         let mut manager = AuthManager::default();
-        let err = manager.validate_for_query(&netease_id(), &settings).unwrap_err();
+        let err = manager
+            .validate_for_query(&netease_id(), &settings)
+            .unwrap_err();
         assert_eq!(err.kind, SourceErrorKind::MissingConfig);
         settings = settings_with_creds();
-        let err = manager.validate_for_query(&netease_id(), &settings).unwrap_err();
+        let err = manager
+            .validate_for_query(&netease_id(), &settings)
+            .unwrap_err();
         assert_eq!(err.kind, SourceErrorKind::LoginRequired);
         manager.test_set_netease_session(
             "app-test",
@@ -630,11 +651,17 @@ mod tests {
             1,
             true,
         );
-        let err = manager.validate_for_query(&netease_id(), &settings).unwrap_err();
+        let err = manager
+            .validate_for_query(&netease_id(), &settings)
+            .unwrap_err();
         assert_eq!(err.kind, SourceErrorKind::LoginRequired);
         let snapshot = manager.snapshot(&netease_id(), &settings);
         assert!(!snapshot.user_session);
         assert!(snapshot.access_token.is_empty());
-        assert!(manager.validate_for_query(&SourceId::new("lrclib"), &settings).is_ok());
+        assert!(
+            manager
+                .validate_for_query(&SourceId::new("lrclib"), &settings)
+                .is_ok()
+        );
     }
 }

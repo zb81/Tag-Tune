@@ -26,7 +26,11 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
 pub fn is_audio_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| AUDIO_EXTENSIONS.iter().any(|allowed| allowed.eq_ignore_ascii_case(ext)))
+        .is_some_and(|ext| {
+            AUDIO_EXTENSIONS
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+        })
 }
 
 /// A user-facing metadata error.
@@ -65,11 +69,23 @@ impl TagFields {
     /// Reads the fields from a generic tag, using empty strings for absent values.
     pub fn from_tag(tag: &Tag) -> Self {
         Self {
-            title: tag.title().map_or_else(String::new, |v| v.trim().to_string()),
-            artist: tag.artist().map_or_else(String::new, |v| v.trim().to_string()),
-            album: tag.album().map_or_else(String::new, |v| v.trim().to_string()),
-            album_artist: tag.get_string(ItemKey::AlbumArtist).unwrap_or("").trim().to_string(),
-            genre: tag.genre().map_or_else(String::new, |v| v.trim().to_string()),
+            title: tag
+                .title()
+                .map_or_else(String::new, |v| v.trim().to_string()),
+            artist: tag
+                .artist()
+                .map_or_else(String::new, |v| v.trim().to_string()),
+            album: tag
+                .album()
+                .map_or_else(String::new, |v| v.trim().to_string()),
+            album_artist: tag
+                .get_string(ItemKey::AlbumArtist)
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            genre: tag
+                .genre()
+                .map_or_else(String::new, |v| v.trim().to_string()),
             year: tag
                 .get_string(ItemKey::RecordingDate)
                 .or_else(|| tag.get_string(ItemKey::Year))
@@ -78,7 +94,9 @@ impl TagFields {
                 .to_string(),
             track: format_position(tag.track(), tag.track_total()),
             disc: format_position(tag.disk(), tag.disk_total()),
-            comment: tag.comment().map_or_else(String::new, |v| v.trim().to_string()),
+            comment: tag
+                .comment()
+                .map_or_else(String::new, |v| v.trim().to_string()),
         }
     }
 
@@ -163,7 +181,10 @@ impl CoverArt {
     /// Reads and validates a cover image from disk.
     pub fn from_file(path: &Path) -> Result<Self, TagError> {
         let data = fs::read(path).map_err(|e| {
-            TagError::new(format!("Could not read cover image {}: {e}", path.display()))
+            TagError::new(format!(
+                "Could not read cover image {}: {e}",
+                path.display()
+            ))
         })?;
         Self::new(data)
     }
@@ -316,9 +337,12 @@ fn probe(path: &Path) -> Result<lofty::file::TaggedFile, TagError> {
     let probe = probe
         .guess_file_type()
         .map_err(|e| TagError::new(format!("Could not read {}: {e}", path.display())))?;
-    probe
-        .read()
-        .map_err(|e| TagError::new(format!("{} is not a supported audio file: {e}", path.display())))
+    probe.read().map_err(|e| {
+        TagError::new(format!(
+            "{} is not a supported audio file: {e}",
+            path.display()
+        ))
+    })
 }
 
 /// Lightweight tag information read for one song list row.
@@ -344,7 +368,12 @@ pub fn read_summary(path: impl AsRef<Path>) -> Result<TrackSummary, TagError> {
         .guess_file_type()
         .map_err(|e| TagError::new(format!("Could not read {}: {e}", path.display())))?
         .read()
-        .map_err(|e| TagError::new(format!("{} is not a supported audio file: {e}", path.display())))?;
+        .map_err(|e| {
+            TagError::new(format!(
+                "{} is not a supported audio file: {e}",
+                path.display()
+            ))
+        })?;
     let Some(tag) = tagged.primary_tag() else {
         return Ok(TrackSummary::default());
     };
@@ -436,12 +465,42 @@ fn apply_disc(tag: &mut Tag, value: Option<(u32, Option<u32>)>) {
     }
 }
 
-fn apply_fields(tag: &mut Tag, fields: &TagFields, track: Option<(u32, Option<u32>)>, disc: Option<(u32, Option<u32>)>) {
-    set_text(tag, &fields.title, |t, v| t.set_title(v), |t| t.remove_title());
-    set_text(tag, &fields.artist, |t, v| t.set_artist(v), |t| t.remove_artist());
-    set_text(tag, &fields.album, |t, v| t.set_album(v), |t| t.remove_album());
-    set_text(tag, &fields.genre, |t, v| t.set_genre(v), |t| t.remove_genre());
-    set_text(tag, &fields.comment, |t, v| t.set_comment(v), |t| t.remove_comment());
+fn apply_fields(
+    tag: &mut Tag,
+    fields: &TagFields,
+    track: Option<(u32, Option<u32>)>,
+    disc: Option<(u32, Option<u32>)>,
+) {
+    set_text(
+        tag,
+        &fields.title,
+        |t, v| t.set_title(v),
+        |t| t.remove_title(),
+    );
+    set_text(
+        tag,
+        &fields.artist,
+        |t, v| t.set_artist(v),
+        |t| t.remove_artist(),
+    );
+    set_text(
+        tag,
+        &fields.album,
+        |t, v| t.set_album(v),
+        |t| t.remove_album(),
+    );
+    set_text(
+        tag,
+        &fields.genre,
+        |t, v| t.set_genre(v),
+        |t| t.remove_genre(),
+    );
+    set_text(
+        tag,
+        &fields.comment,
+        |t, v| t.set_comment(v),
+        |t| t.remove_comment(),
+    );
 
     let album_artist = fields.album_artist.trim();
     if album_artist.is_empty() {
@@ -536,7 +595,8 @@ mod tests {
     impl TempCopy {
         fn new(fixture: &str) -> Self {
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("tag-tune-tags-{}-{id}", std::process::id()));
+            let dir =
+                std::env::temp_dir().join(format!("tag-tune-tags-{}-{id}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             let path = dir.join(fixture);
             fs::copy(fixture_path(fixture), &path).unwrap();
@@ -560,7 +620,12 @@ mod tests {
     }
 
     fn logo_png() -> Vec<u8> {
-        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join("TagTune.png")).unwrap()
+        fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join("TagTune.png"),
+        )
+        .unwrap()
     }
 
     fn sample_fields() -> TagFields {
@@ -596,11 +661,16 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{fixture}: {e}"));
             let loaded = load(&copy.path).unwrap_or_else(|e| panic!("{fixture}: {e}"));
             assert_eq!(loaded.fields, fields, "{fixture} text fields");
-            let got = loaded.cover.unwrap_or_else(|| panic!("{fixture}: cover missing"));
+            let got = loaded
+                .cover
+                .unwrap_or_else(|| panic!("{fixture}: cover missing"));
             assert_eq!(got.data, cover.data, "{fixture} cover bytes");
             assert_eq!(got.mime, "image/png", "{fixture} cover mime");
             assert!(
-                loaded.audio.as_ref().is_some_and(|a| a.sample_rate_hz.is_some() || a.duration_secs > 0.0),
+                loaded
+                    .audio
+                    .as_ref()
+                    .is_some_and(|a| a.sample_rate_hz.is_some() || a.duration_secs > 0.0),
                 "{fixture}: audio properties still readable"
             );
         }
@@ -620,7 +690,9 @@ mod tests {
             };
             existing.insert_text(ItemKey::Composer, "J. S. Bach".into());
             existing.insert_text(ItemKey::Isrc, "USXYZ1234567".into());
-            existing.save_to_path(&copy.path, WriteOptions::default()).unwrap();
+            existing
+                .save_to_path(&copy.path, WriteOptions::default())
+                .unwrap();
 
             let fields = sample_fields();
             write(&copy.path, &fields, &CoverChange::Replace(cover.clone())).unwrap();
@@ -642,8 +714,16 @@ mod tests {
 
             let tagged = probe(&copy.path).unwrap();
             let primary = tagged.primary_tag().unwrap();
-            assert_eq!(primary.get_string(ItemKey::Composer), Some("J. S. Bach"), "{fixture}");
-            assert_eq!(primary.get_string(ItemKey::Isrc), Some("USXYZ1234567"), "{fixture}");
+            assert_eq!(
+                primary.get_string(ItemKey::Composer),
+                Some("J. S. Bach"),
+                "{fixture}"
+            );
+            assert_eq!(
+                primary.get_string(ItemKey::Isrc),
+                Some("USXYZ1234567"),
+                "{fixture}"
+            );
 
             // Removing the cover empties the picture list while leaving text tags intact.
             write(&copy.path, &second, &CoverChange::Remove).unwrap();
@@ -656,7 +736,12 @@ mod tests {
     #[test]
     fn clearing_every_field_removes_the_tag() {
         let copy = TempCopy::new("sample.flac");
-        write(&copy.path, &sample_fields(), &CoverChange::Replace(CoverArt::new(logo_png()).unwrap())).unwrap();
+        write(
+            &copy.path,
+            &sample_fields(),
+            &CoverChange::Replace(CoverArt::new(logo_png()).unwrap()),
+        )
+        .unwrap();
         write(&copy.path, &TagFields::default(), &CoverChange::Remove).unwrap();
         let loaded = load(&copy.path).unwrap();
         assert!(loaded.fields.is_empty(), "fields: {:?}", loaded.fields);
@@ -669,7 +754,10 @@ mod tests {
     fn rejects_bad_positions_and_non_audio_files() {
         assert_eq!(parse_position("", "Track").unwrap(), None);
         assert_eq!(parse_position(" 3 ", "Track").unwrap(), Some((3, None)));
-        assert_eq!(parse_position("3/12", "Track").unwrap(), Some((3, Some(12))));
+        assert_eq!(
+            parse_position("3/12", "Track").unwrap(),
+            Some((3, Some(12)))
+        );
         assert_eq!(parse_position("3/", "Track").unwrap(), Some((3, None)));
         assert!(parse_position("three", "Track").is_err());
         assert!(parse_position("3/12/1", "Track").is_err());

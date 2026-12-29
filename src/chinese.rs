@@ -50,14 +50,26 @@ mod tests {
 
     #[test]
     fn converts_chinese_with_opencc_and_leaves_latin_untouched() {
-        assert_eq!(ChineseVariant::Simplified.convert("周杰倫 - 龍捲風"), "周杰伦 - 龙卷风");
-        assert_eq!(ChineseVariant::Traditional.convert("周杰伦 - 龙卷风"), "周杰倫 - 龍捲風");
+        assert_eq!(
+            ChineseVariant::Simplified.convert("周杰倫 - 龍捲風"),
+            "周杰伦 - 龙卷风"
+        );
+        assert_eq!(
+            ChineseVariant::Traditional.convert("周杰伦 - 龙卷风"),
+            "周杰倫 - 龍捲風"
+        );
         assert_eq!(ChineseVariant::Traditional.convert("叶惠美"), "葉惠美");
-        assert_eq!(ChineseVariant::Traditional.convert("网易云音乐"), "網易雲音樂");
+        assert_eq!(
+            ChineseVariant::Traditional.convert("网易云音乐"),
+            "網易雲音樂"
+        );
         assert_eq!(ChineseVariant::Traditional.convert("设置"), "設置");
         assert_eq!(ChineseVariant::Traditional.convert("注释"), "註釋");
         assert_eq!(ChineseVariant::Simplified.convert("設置"), "设置");
-        assert_eq!(ChineseVariant::Simplified.convert("網易雲音樂"), "网易云音乐");
+        assert_eq!(
+            ChineseVariant::Simplified.convert("網易雲音樂"),
+            "网易云音乐"
+        );
 
         // Latin-only text (and mixed text's Latin parts) is not translated or transliterated.
         assert_eq!(

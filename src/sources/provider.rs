@@ -1,8 +1,8 @@
 //! Provider traits and the per-request context passed to them.
 
 use super::{
-    LyricCandidate, LyricQuery, MetadataCandidate, MetadataQuery, MetadataSearchPage, PageRequest,
-    LookupOutcome, SourceDescriptor, SourceError,
+    LookupOutcome, LyricCandidate, LyricQuery, MetadataCandidate, MetadataQuery,
+    MetadataSearchPage, PageRequest, SourceDescriptor, SourceError,
 };
 
 /// Pure-data snapshot of a source's authentication state.
@@ -49,11 +49,7 @@ pub trait MetadataProvider: Send + Sync {
         page: &PageRequest,
     ) -> Result<MetadataSearchPage, SourceError>;
 
-    fn thumbnail(
-        &self,
-        ctx: &ProviderContext,
-        candidate: &MetadataCandidate,
-    ) -> Option<Vec<u8>>;
+    fn thumbnail(&self, ctx: &ProviderContext, candidate: &MetadataCandidate) -> Option<Vec<u8>>;
 
     fn resolve(
         &self,

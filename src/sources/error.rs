@@ -34,11 +34,7 @@ impl SourceError {
         }
     }
 
-    pub fn with_detail(
-        source: SourceId,
-        kind: SourceErrorKind,
-        detail: impl Into<String>,
-    ) -> Self {
+    pub fn with_detail(source: SourceId, kind: SourceErrorKind, detail: impl Into<String>) -> Self {
         Self {
             source,
             kind,
@@ -61,6 +57,10 @@ mod tests {
         assert_eq!(err.source, SourceId::new("netease"));
         assert_eq!(err.kind, SourceErrorKind::Http(500));
         assert_eq!(err.detail, "server error");
-        assert!(SourceError::new(SourceId::new("lrclib"), SourceErrorKind::Network).detail.is_empty());
+        assert!(
+            SourceError::new(SourceId::new("lrclib"), SourceErrorKind::Network)
+                .detail
+                .is_empty()
+        );
     }
 }

@@ -94,7 +94,10 @@ impl Texts {
         self.pick("Open folder", "打开文件夹")
     }
     pub fn open_folder_tooltip(self) -> &'static str {
-        self.pick("Choose a folder and list its songs", "选择文件夹并列出其中的歌曲")
+        self.pick(
+            "Choose a folder and list its songs",
+            "选择文件夹并列出其中的歌曲",
+        )
     }
 
     // ---- Empty state ----
@@ -347,7 +350,10 @@ impl Texts {
         )
     }
     pub fn footer_default_editor(self) -> &'static str {
-        self.pick("Edit the fields, then press Save changes.", "编辑字段后点击“保存更改”。")
+        self.pick(
+            "Edit the fields, then press Save changes.",
+            "编辑字段后点击“保存更改”。",
+        )
     }
 
     // ---- Settings dialog ----
@@ -429,7 +435,10 @@ impl Texts {
         self.pick("Signed in — ready to search", "已登录——可以搜索")
     }
     pub fn netease_account_signed_out(self) -> &'static str {
-        self.pick("Not signed in — scan the QR code to authorize search", "未登录——请扫码授权后搜索")
+        self.pick(
+            "Not signed in — scan the QR code to authorize search",
+            "未登录——请扫码授权后搜索",
+        )
     }
     pub fn netease_credentials_short(self) -> &'static str {
         self.pick("No NetEase credentials", "未配置凭证")
@@ -497,9 +506,7 @@ impl Texts {
     pub fn candidates_page(self, current: usize, total: usize) -> String {
         match self.lang {
             Language::En => format!("Page {current} of {total}"),
-            Language::Zh | Language::ZhHant => {
-                self.localized(format!("第 {current} / {total} 页"))
-            }
+            Language::Zh | Language::ZhHant => self.localized(format!("第 {current} / {total} 页")),
         }
     }
     pub fn candidates_total(self, total: usize) -> String {
@@ -524,7 +531,10 @@ impl Texts {
         self.pick("Fetching the selected match…", "正在获取所选结果…")
     }
     pub fn candidate_cancelled(self) -> &'static str {
-        self.pick("Selection cancelled — fields unchanged.", "已取消选择，字段未修改。")
+        self.pick(
+            "Selection cancelled — fields unchanged.",
+            "已取消选择，字段未修改。",
+        )
     }
     pub fn no_matches(self) -> &'static str {
         self.pick(
@@ -580,12 +590,18 @@ impl Texts {
 
     pub fn source_metadata_search_label(self, source: &SourceId, pending: bool) -> String {
         match source.as_str() {
-            "musicbrainz" => {
-                if pending { self.mb_searching() } else { self.mb_search() }.to_string()
+            "musicbrainz" => if pending {
+                self.mb_searching()
+            } else {
+                self.mb_search()
             }
-            "netease" => {
-                if pending { self.ne_searching() } else { self.ne_search() }.to_string()
+            .to_string(),
+            "netease" => if pending {
+                self.ne_searching()
+            } else {
+                self.ne_search()
             }
+            .to_string(),
             _ => {
                 if pending {
                     self.localized(format!("Searching {}…", self.source_name(source)))
@@ -627,16 +643,20 @@ impl Texts {
                 "netease" => self.netease_signed_out_short().to_string(),
                 _ => self.localized(format!("{} not signed in", self.source_name(source))),
             },
-            AuthStatus::Failed { kind } => self.source_error(&SourceError::new(
-                source.clone(),
-                kind.clone(),
-            )),
+            AuthStatus::Failed { kind } => {
+                self.source_error(&SourceError::new(source.clone(), kind.clone()))
+            }
         }
     }
 
     pub fn auth_action_label(self, source: &SourceId, ready: bool) -> String {
         if source.as_str() == "netease" {
-            return if ready { self.netease_relogin() } else { self.netease_login() }.to_string();
+            return if ready {
+                self.netease_relogin()
+            } else {
+                self.netease_login()
+            }
+            .to_string();
         }
         let name = self.source_name(source);
         match self.lang {
@@ -664,7 +684,9 @@ impl Texts {
         let name = self.source_name(source);
         match self.lang {
             Language::En => format!("Signed in to {name}. You can search now."),
-            Language::Zh | Language::ZhHant => self.localized(format!("{name}登录成功，现在可以搜索了。")),
+            Language::Zh | Language::ZhHant => {
+                self.localized(format!("{name}登录成功，现在可以搜索了。"))
+            }
         }
     }
 
@@ -696,9 +718,9 @@ impl Texts {
         }
         let name = self.source_name(source);
         match self.lang {
-            Language::En => format!(
-                "Scan the QR code with the {name} mobile app and confirm to sign in."
-            ),
+            Language::En => {
+                format!("Scan the QR code with the {name} mobile app and confirm to sign in.")
+            }
             Language::Zh | Language::ZhHant => {
                 self.localized(format!("使用{name}手机 App 扫描二维码并确认登录。"))
             }
@@ -783,16 +805,24 @@ impl Texts {
                 }
             }
             SourceErrorKind::NotAuthorized => {
-                let detail = if error.detail.is_empty() { "unknown".to_string() } else { error.detail.clone() };
+                let detail = if error.detail.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    error.detail.clone()
+                };
                 match self.lang {
-                    Language::En => format!("This {source} app is not authorized for the API: {detail}"),
+                    Language::En => {
+                        format!("This {source} app is not authorized for the API: {detail}")
+                    }
                     Language::Zh | Language::ZhHant => {
                         self.localized(format!("当前{source}应用未获接口授权：{detail}"))
                     }
                 }
             }
             SourceErrorKind::RateLimited => match self.lang {
-                Language::En => format!("{source} rate limit reached. Wait a moment and try again."),
+                Language::En => {
+                    format!("{source} rate limit reached. Wait a moment and try again.")
+                }
                 Language::Zh | Language::ZhHant => {
                     self.localized(format!("{source} 请求过于频繁，请稍后重试。"))
                 }
@@ -836,9 +866,9 @@ impl Texts {
                     error.detail.clone()
                 }
             }
-            SourceErrorKind::InvalidCandidate => {
-                self.localized(format!("The selected {source} match could not be resolved."))
-            }
+            SourceErrorKind::InvalidCandidate => self.localized(format!(
+                "The selected {source} match could not be resolved."
+            )),
             SourceErrorKind::Unsupported => {
                 self.localized(format!("{source} does not support this operation."))
             }
@@ -1065,7 +1095,10 @@ impl Texts {
         )
     }
     pub fn netease_logged_out(self) -> &'static str {
-        self.pick("Signed out of NetEase Cloud Music.", "已退出网易云音乐账号。")
+        self.pick(
+            "Signed out of NetEase Cloud Music.",
+            "已退出网易云音乐账号。",
+        )
     }
     pub fn netease_credentials_missing(self) -> &'static str {
         self.pick(
@@ -1102,7 +1135,9 @@ impl Texts {
     pub fn folder_dialog_failed(self, err: &str) -> String {
         match self.lang {
             Language::En => format!("Folder dialog failed: {err}"),
-            Language::Zh | Language::ZhHant => self.localized(format!("打开文件夹对话框失败：{err}")),
+            Language::Zh | Language::ZhHant => {
+                self.localized(format!("打开文件夹对话框失败：{err}"))
+            }
         }
     }
     /// Status message after a folder was scanned and its songs were added to the list.
@@ -1138,9 +1173,7 @@ impl Texts {
     pub fn cover_dialog_failed(self, err: &str) -> String {
         match self.lang {
             Language::En => format!("Cover dialog failed: {err}"),
-            Language::Zh | Language::ZhHant => {
-                self.localized(format!("选择封面对话框失败：{err}"))
-            }
+            Language::Zh | Language::ZhHant => self.localized(format!("选择封面对话框失败：{err}")),
         }
     }
     pub fn unsupported_drop(self) -> String {
@@ -1169,18 +1202,18 @@ impl Texts {
     }
     pub fn cover_decode_error(self) -> String {
         match self.lang {
-            Language::En => "That image could not be decoded for preview. Choose a PNG, JPEG, GIF or BMP image.".to_string(),
-            Language::Zh | Language::ZhHant => self.localized(
-                "该图片无法解码预览，请选择 PNG、JPEG、GIF 或 BMP 图片。".to_string(),
-            ),
+            Language::En => {
+                "That image could not be decoded for preview. Choose a PNG, JPEG, GIF or BMP image."
+                    .to_string()
+            }
+            Language::Zh | Language::ZhHant => self
+                .localized("该图片无法解码预览，请选择 PNG、JPEG、GIF 或 BMP 图片。".to_string()),
         }
     }
     pub fn reverted(self) -> String {
         match self.lang {
             Language::En => "Reverted to the saved tags".to_string(),
-            Language::Zh | Language::ZhHant => {
-                self.localized("已还原为上次保存的标签".to_string())
-            }
+            Language::Zh | Language::ZhHant => self.localized("已还原为上次保存的标签".to_string()),
         }
     }
     pub fn lookup_needs_file(self, source: &SourceId) -> String {
@@ -1244,9 +1277,7 @@ impl Texts {
                     "Cover art could not be decoded; existing cover kept. ".to_string()
                 }
                 CoverOutcome::Error(err) => format!("Cover not updated: {err} "),
-                CoverOutcome::NoneFound => {
-                    "No cover art found on Cover Art Archive. ".to_string()
-                }
+                CoverOutcome::NoneFound => "No cover art found on Cover Art Archive. ".to_string(),
             },
             Language::Zh | Language::ZhHant => {
                 let note = match cover {
@@ -1295,7 +1326,9 @@ impl Texts {
                     "Cover art could not be decoded; existing cover kept. ".to_string()
                 }
                 CoverOutcome::Error(err) => format!("Cover not updated: {err} "),
-                CoverOutcome::NoneFound => "No cover art found on NetEase Cloud Music. ".to_string(),
+                CoverOutcome::NoneFound => {
+                    "No cover art found on NetEase Cloud Music. ".to_string()
+                }
             },
             Language::Zh | Language::ZhHant => {
                 let note = match cover {
@@ -1356,7 +1389,9 @@ impl Texts {
                     Language::Zh | Language::ZhHant => {
                         let note = match cover {
                             CoverOutcome::Added => "已添加封面。".to_string(),
-                            CoverOutcome::DecodeFailed => "封面无法解码，已保留原封面。".to_string(),
+                            CoverOutcome::DecodeFailed => {
+                                "封面无法解码，已保留原封面。".to_string()
+                            }
                             CoverOutcome::Error(err) => format!("封面未更新：{err} "),
                             CoverOutcome::NoneFound => "没有找到封面。".to_string(),
                         };
@@ -1393,7 +1428,9 @@ impl Texts {
         match err {
             NeteaseError::LoginRequired => self.netease_login_required().to_string(),
             NeteaseError::NotAuthorized(detail) => match self.lang {
-                Language::En => format!("This NetEase app is not authorized for the search API: {detail}"),
+                Language::En => {
+                    format!("This NetEase app is not authorized for the search API: {detail}")
+                }
                 Language::Zh | Language::ZhHant => {
                     self.localized(format!("当前网易云应用未获搜索接口授权：{detail}"))
                 }
@@ -1468,7 +1505,10 @@ mod tests {
         assert_eq!(zh.filter_no_lyrics(), "无歌词");
         assert_eq!(en.playlist_filtered_count(2, 5), "2 of 5 songs");
         assert_eq!(zh.playlist_filtered_count(2, 5), "显示 2 / 5 首歌曲");
-        assert_ne!(en.playlist_search_placeholder(), zh.playlist_search_placeholder());
+        assert_ne!(
+            en.playlist_search_placeholder(),
+            zh.playlist_search_placeholder()
+        );
         assert_ne!(en.playlist_no_results(), zh.playlist_no_results());
         assert_ne!(en.mb_hint(), zh.mb_hint());
         let filled_zh = zh.filled("乌鸦", "许嵩", "呼吸之野", 100, CoverOutcome::Added);
@@ -1490,15 +1530,24 @@ mod tests {
         assert!(filled_zh.contains("呼吸之野"), "{filled_zh}");
         assert!(filled_zh.contains("已添加封面"), "{filled_zh}");
         let filled_en = en.filled_netease("乌鸦", "许嵩", "", CoverOutcome::NoneFound);
-        assert!(filled_en.contains("Filled from NetEase Cloud Music"), "{filled_en}");
-        assert!(filled_en.contains("No cover art found on NetEase Cloud Music"), "{filled_en}");
+        assert!(
+            filled_en.contains("Filled from NetEase Cloud Music"),
+            "{filled_en}"
+        );
+        assert!(
+            filled_en.contains("No cover art found on NetEase Cloud Music"),
+            "{filled_en}"
+        );
         assert!(!filled_en.contains("% match"), "{filled_en}");
 
         assert_ne!(en.ne_title(), zh.ne_title());
         assert_ne!(en.ne_hint(), zh.ne_hint());
         assert_ne!(en.ne_search(), zh.ne_search());
         assert_ne!(en.netease_login_desc(), zh.netease_login_desc());
-        assert_ne!(en.netease_credentials_missing(), zh.netease_credentials_missing());
+        assert_ne!(
+            en.netease_credentials_missing(),
+            zh.netease_credentials_missing()
+        );
         assert_ne!(en.netease_login_required(), zh.netease_login_required());
         assert_eq!(en.source_musicbrainz(), "MusicBrainz");
         assert_eq!(zh.source_netease(), "网易云");
@@ -1525,8 +1574,14 @@ mod tests {
         assert_eq!(zh.theme_name(ColorTheme::Default), "默认");
         assert_eq!(en.theme_name(ColorTheme::Gruvbox), "Gruvbox");
         assert_eq!(zh.theme_name(ColorTheme::Solarized), "Solarized");
-        assert_eq!(en.candidates_ready(1), "Found 1 match — choose one to fill in.");
-        assert_eq!(en.candidates_ready(2), "Found 2 matches — choose one to fill in.");
+        assert_eq!(
+            en.candidates_ready(1),
+            "Found 1 match — choose one to fill in."
+        );
+        assert_eq!(
+            en.candidates_ready(2),
+            "Found 2 matches — choose one to fill in."
+        );
         assert!(zh.candidates_ready(3).contains("3 个匹配结果"));
         assert_ne!(en.candidates_hint(), zh.candidates_hint());
         assert_ne!(en.candidate_cancelled(), zh.candidate_cancelled());
@@ -1553,15 +1608,33 @@ mod tests {
         );
         assert_eq!(en.lyrics_preview(), "Preview");
         assert_eq!(zh.lyrics_preview(), "预览");
-        assert_eq!(en.lyrics_found(1), "Found 1 lyric result — preview or download one.");
-        assert_eq!(en.lyrics_found(2), "Found 2 lyric results — preview or download one.");
+        assert_eq!(
+            en.lyrics_found(1),
+            "Found 1 lyric result — preview or download one."
+        );
+        assert_eq!(
+            en.lyrics_found(2),
+            "Found 2 lyric results — preview or download one."
+        );
         assert!(zh.lyrics_found(2).contains("2 个歌词结果"));
         assert!(en.lyrics_searching_for("Song", "").contains("“Song”…"));
-        assert!(en.lyrics_searching_for("Song", "Artist").contains("by Artist"));
+        assert!(
+            en.lyrics_searching_for("Song", "Artist")
+                .contains("by Artist")
+        );
         assert!(zh.lyrics_searching_for("乌鸦", "许嵩").contains("许嵩"));
-        assert!(en.lrclib_error(&LrclibError::Http(500)).contains("HTTP 500"));
-        assert!(zh.lrclib_error(&LrclibError::Http(500)).contains("LRCLIB 请求失败"));
-        assert!(zh.lrclib_error(&LrclibError::Network("x".into())).contains("连接 LRCLIB 失败"));
+        assert!(
+            en.lrclib_error(&LrclibError::Http(500))
+                .contains("HTTP 500")
+        );
+        assert!(
+            zh.lrclib_error(&LrclibError::Http(500))
+                .contains("LRCLIB 请求失败")
+        );
+        assert!(
+            zh.lrclib_error(&LrclibError::Network("x".into()))
+                .contains("连接 LRCLIB 失败")
+        );
         assert_eq!(Language::ZhHant.texts().lyrics_download(), "下載");
         assert_eq!(Language::ZhHant.texts().lyrics_preview(), "預覽");
         assert_eq!(en.lyrics_match_album(), "Album match");
@@ -1578,13 +1651,18 @@ mod tests {
             let zh_label = zh.auth_status_label(&netease, &status);
             assert_ne!(en_label, zh_label, "{status:?}");
             assert_eq!(
-                Language::ZhHant.texts().auth_status_label(&netease, &status),
+                Language::ZhHant
+                    .texts()
+                    .auth_status_label(&netease, &status),
                 crate::chinese::to_traditional(&zh_label)
             );
         }
         assert_eq!(en.qr_status_label(&QrStatus::Waiting), "Waiting for scan…");
         assert_eq!(zh.qr_status_label(&QrStatus::Waiting), "等待扫码…");
-        assert_eq!(Language::ZhHant.texts().qr_status_label(&QrStatus::Expired), "二維碼已過期。");
+        assert_eq!(
+            Language::ZhHant.texts().qr_status_label(&QrStatus::Expired),
+            "二維碼已過期。"
+        );
         assert_eq!(en.source_name(&SourceId::new("custom")), "custom");
         let mb = SourceId::new("musicbrainz");
         let network = SourceError::with_detail(mb.clone(), SourceErrorKind::Network, "x");
@@ -1592,7 +1670,10 @@ mod tests {
             en.source_error(&network),
             "Network error contacting MusicBrainz: x"
         );
-        assert!(!en.source_error(&network).contains("MusicBrainz: Network error"));
+        assert!(
+            !en.source_error(&network)
+                .contains("MusicBrainz: Network error")
+        );
         assert!(zh.source_error(&network).contains("连接MusicBrainz失败：x"));
         assert!(!zh.source_error(&network).contains("Network error"));
         let no_match = SourceError::new(mb, SourceErrorKind::NoMatch);
@@ -1606,23 +1687,26 @@ mod tests {
             100,
             CoverOutcome::NoneFound,
         );
-        assert!(filled_custom.contains("Filled from custom"), "{filled_custom}");
-        assert!(!filled_custom.contains("NetEase"), "{filled_custom}");
-        let filled_zh = zh.filled_source(
-            &custom,
-            "Song",
-            "Artist",
-            "Album",
-            100,
-            CoverOutcome::Added,
+        assert!(
+            filled_custom.contains("Filled from custom"),
+            "{filled_custom}"
         );
+        assert!(!filled_custom.contains("NetEase"), "{filled_custom}");
+        let filled_zh =
+            zh.filled_source(&custom, "Song", "Artist", "Album", 100, CoverOutcome::Added);
         assert!(filled_zh.contains("已从custom填充"), "{filled_zh}");
-        assert_eq!(en.auth_status_label(&SourceId::new("lrclib"), &AuthStatus::NotRequired), "");
+        assert_eq!(
+            en.auth_status_label(&SourceId::new("lrclib"), &AuthStatus::NotRequired),
+            ""
+        );
         assert_eq!(en.language_system(), "Follow system");
         assert_eq!(zh.language_system(), "跟随系统");
         assert_eq!(en.appearance_system(), "Follow system");
         assert_eq!(zh.appearance_system(), "跟随系统");
-        assert!(en.netease_credentials_missing().contains("TAG_TUNE_NETEASE_APP_ID"));
+        assert!(
+            en.netease_credentials_missing()
+                .contains("TAG_TUNE_NETEASE_APP_ID")
+        );
         assert!(zh.netease_credentials_missing().contains("settings.json"));
         assert_eq!(
             LanguagePreference::System
@@ -1669,26 +1753,68 @@ mod tests {
         assert_eq!(hant.candidates_jump_placeholder(), "頁碼");
         assert_eq!(hant.candidates_jump(), "跳轉");
         let filled_hant = hant.filled("烏鴉", "許嵩", "呼吸之野", 100, CoverOutcome::Added);
-        assert!(filled_hant.contains("已從 MusicBrainz 填充"), "{filled_hant}");
+        assert!(
+            filled_hant.contains("已從 MusicBrainz 填充"),
+            "{filled_hant}"
+        );
         assert!(filled_hant.contains("已添加封面"), "{filled_hant}");
         let netease_hant = hant.filled_netease("烏鴉", "許嵩", "呼吸之野", CoverOutcome::Added);
-        assert!(netease_hant.contains("已從網易雲音樂填充"), "{netease_hant}");
+        assert!(
+            netease_hant.contains("已從網易雲音樂填充"),
+            "{netease_hant}"
+        );
         let login_hant = hant.netease_error(&NeteaseError::LoginRequired);
-        assert!(login_hant.contains("掃碼") && login_hant.contains("網易雲音樂"), "{login_hant}");
+        assert!(
+            login_hant.contains("掃碼") && login_hant.contains("網易雲音樂"),
+            "{login_hant}"
+        );
 
-        assert!(en.lookup_needs_file(&SourceId::new("netease")).contains("NetEase Cloud Music"));
-        assert!(zh.lookup_needs_file(&SourceId::new("netease")).contains("网易云音乐"));
-        assert!(en.lookup_missing_fields(&SourceId::new("netease"), true, true).contains("NetEase Cloud Music"));
-        assert!(zh.lookup_missing_fields(&SourceId::new("netease"), false, true).contains("歌手"));
-        assert!(en.searching(&SourceId::new("netease"), "乌鸦", "许嵩").contains("NetEase Cloud Music"));
-        assert!(zh.searching(&SourceId::new("netease"), "乌鸦", "许嵩").contains("网易云音乐"));
+        assert!(
+            en.lookup_needs_file(&SourceId::new("netease"))
+                .contains("NetEase Cloud Music")
+        );
+        assert!(
+            zh.lookup_needs_file(&SourceId::new("netease"))
+                .contains("网易云音乐")
+        );
+        assert!(
+            en.lookup_missing_fields(&SourceId::new("netease"), true, true)
+                .contains("NetEase Cloud Music")
+        );
+        assert!(
+            zh.lookup_missing_fields(&SourceId::new("netease"), false, true)
+                .contains("歌手")
+        );
+        assert!(
+            en.searching(&SourceId::new("netease"), "乌鸦", "许嵩")
+                .contains("NetEase Cloud Music")
+        );
+        assert!(
+            zh.searching(&SourceId::new("netease"), "乌鸦", "许嵩")
+                .contains("网易云音乐")
+        );
 
-        let api = NeteaseError::Api { code: 1402, message: "非法sign参数".into() };
+        let api = NeteaseError::Api {
+            code: 1402,
+            message: "非法sign参数".into(),
+        };
         assert!(en.netease_error(&api).contains("(1402)"));
         assert!(zh.netease_error(&api).contains("网易云接口错误"));
-        assert!(zh.netease_error(&NeteaseError::LoginRequired).contains("扫码登录"));
-        assert!(en.netease_error(&NeteaseError::NotAuthorized("denied".into())).contains("not authorized"));
-        assert!(zh.netease_error(&NeteaseError::NoMatch("x".into())).contains("没有找到匹配的歌曲"));
-        assert!(en.netease_error(&NeteaseError::InvalidConfig("bad key".into())).contains("bad key"));
+        assert!(
+            zh.netease_error(&NeteaseError::LoginRequired)
+                .contains("扫码登录")
+        );
+        assert!(
+            en.netease_error(&NeteaseError::NotAuthorized("denied".into()))
+                .contains("not authorized")
+        );
+        assert!(
+            zh.netease_error(&NeteaseError::NoMatch("x".into()))
+                .contains("没有找到匹配的歌曲")
+        );
+        assert!(
+            en.netease_error(&NeteaseError::InvalidConfig("bad key".into()))
+                .contains("bad key")
+        );
     }
 }

@@ -83,7 +83,10 @@ impl std::fmt::Display for NeteaseError {
         match self {
             Self::LoginRequired => write!(f, "Sign in to NetEase Cloud Music first."),
             Self::NotAuthorized(message) => {
-                write!(f, "This NetEase app is not authorized for the search API: {message}")
+                write!(
+                    f,
+                    "This NetEase app is not authorized for the search API: {message}"
+                )
             }
             Self::Api { code, message } => write!(f, "NetEase API error {code}: {message}"),
             Self::InvalidConfig(message) => write!(f, "{message}"),
@@ -106,6 +109,8 @@ pub struct NeteaseCandidate {
     /// Song ID accepted by the open-platform lyric endpoint (present whenever the search
     /// response carries a usable ID, even if a cover URL is already available).
     song_id: Option<String>,
+    /// Track duration in seconds converted from the search result's millisecond field.
+    duration_secs: Option<f64>,
 }
 
 impl NeteaseCandidate {
@@ -139,6 +144,7 @@ pub(crate) fn test_candidate(outcome: LookupOutcome) -> NeteaseCandidate {
         cover_url: None,
         detail_song_id: None,
         song_id: None,
+        duration_secs: None,
     }
 }
 
@@ -332,16 +338,19 @@ pub fn decode_private_key(input: &str) -> Result<Vec<u8>, NeteaseError> {
 fn rsa_key_pair(private_key: &str) -> Result<RsaKeyPair, NeteaseError> {
     let der = decode_private_key(private_key)?;
     RsaKeyPair::from_pkcs8(&der).map_err(|_| {
-        NeteaseError::InvalidConfig(
-            "The NetEase PrivateKey is not a valid PKCS#8 RSA key.".into(),
-        )
+        NeteaseError::InvalidConfig("The NetEase PrivateKey is not a valid PKCS#8 RSA key.".into())
     })
 }
 
 fn rsa_sign_base64(data: &[u8], key: &RsaKeyPair) -> Result<String, NeteaseError> {
     let mut signature = vec![0u8; key.public().modulus_len()];
-    key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), data, &mut signature)
-        .map_err(|_| NeteaseError::InvalidConfig("Could not sign the NetEase request.".into()))?;
+    key.sign(
+        &RSA_PKCS1_SHA256,
+        &SystemRandom::new(),
+        data,
+        &mut signature,
+    )
+    .map_err(|_| NeteaseError::InvalidConfig("Could not sign the NetEase request.".into()))?;
     Ok(BASE64.encode(signature))
 }
 
@@ -432,7 +441,10 @@ fn signed_params(
     params.insert("timestamp", request.timestamp_ms.to_string());
     params.insert("device", device_json(&device_id));
     params.insert("bizContent", biz.to_string());
-    if let Some(token) = request.access_token.filter(|token| !token.trim().is_empty()) {
+    if let Some(token) = request
+        .access_token
+        .filter(|token| !token.trim().is_empty())
+    {
         params.insert("accessToken", token.trim().to_string());
     }
 
@@ -555,7 +567,11 @@ fn get_signed(
     biz: Value,
 ) -> Result<Value, NeteaseError> {
     let params = signed_params(request, biz)?;
-    let url = format!("{}{path}?{}", base.trim_end_matches('/'), query_string(&params));
+    let url = format!(
+        "{}{path}?{}",
+        base.trim_end_matches('/'),
+        query_string(&params)
+    );
     let response = agent
         .get(&url)
         .set("User-Agent", USER_AGENT)
@@ -626,9 +642,11 @@ fn anonymous_login_with(
 
 fn expiry_from(expire: Option<&Value>, now: u64) -> u64 {
     let raw = expire.and_then(|value| {
-        value
-            .as_u64()
-            .or_else(|| value.as_str().and_then(|text| text.trim().parse::<u64>().ok()))
+        value.as_u64().or_else(|| {
+            value
+                .as_str()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+        })
     });
     match raw {
         // A duration in seconds (the API currently returns 86400).
@@ -680,14 +698,8 @@ fn start_qr_login_with(
     } else {
         generate_device_id()
     };
-    let (anonymous_token, _) = anonymous_login_with(
-        agent,
-        base,
-        app_id,
-        private_key,
-        &device_id,
-        timestamp_ms,
-    )?;
+    let (anonymous_token, _) =
+        anonymous_login_with(agent, base, app_id, private_key, &device_id, timestamp_ms)?;
 
     let request = SignedRequest {
         app_id,
@@ -927,8 +939,7 @@ pub fn sanitize_netease_lrc(raw: &str) -> String {
         start += 1;
     }
     let mut end = lines.len();
-    while end > start
-        && (lines[end - 1].trim().is_empty() || line_is_json_metadata(lines[end - 1]))
+    while end > start && (lines[end - 1].trim().is_empty() || line_is_json_metadata(lines[end - 1]))
     {
         end -= 1;
     }
@@ -1057,7 +1068,7 @@ fn search_lyrics_with(
             title: candidate.outcome.title,
             artist: candidate.outcome.artist,
             album: candidate.outcome.album,
-            duration_secs: None,
+            duration_secs: candidate.duration_secs,
             lyrics,
         });
     }
@@ -1329,10 +1340,8 @@ fn fetch_song_detail(
         ],
     )
     .and_then(normalize_cover_url);
-    let album = string_field(&data, &["albumName", "album_name", "album"])
-        .map(str::to_string);
-    let artist = string_field(&data, &["artistName", "artist_name", "artist"])
-        .map(str::to_string);
+    let album = string_field(&data, &["albumName", "album_name", "album"]).map(str::to_string);
+    let artist = string_field(&data, &["artistName", "artist_name", "artist"]).map(str::to_string);
     let year = ["publishTime", "publish_time"]
         .iter()
         .find_map(|key| data.get(*key))
@@ -1377,7 +1386,9 @@ fn fetch_cover(agent: &ureq::Agent, url: &str) -> Result<Option<CoverArt>, Strin
     if detect_image_mime(&bytes).is_none() {
         return Err("NetEase returned an unrecognized cover image.".to_string());
     }
-    CoverArt::new(bytes).map(Some).map_err(|err| err.to_string())
+    CoverArt::new(bytes)
+        .map(Some)
+        .map_err(|err| err.to_string())
 }
 
 fn find_song_array(value: &Value) -> Option<&Vec<Value>> {
@@ -1563,7 +1574,10 @@ fn normalize_cover_url(raw: &str) -> Option<String> {
     })
 }
 
-fn search_cover_url(song: &serde_json::Map<String, Value>, album: Option<&serde_json::Map<String, Value>>) -> Option<String> {
+fn search_cover_url(
+    song: &serde_json::Map<String, Value>,
+    album: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
     let keys = [
         "coverImgUrl",
         "cover_img_url",
@@ -1610,6 +1624,16 @@ fn detail_song_id(song: &serde_json::Map<String, Value>) -> Option<String> {
     }
 }
 
+/// Converts NetEase's millisecond duration (`duration` or `dt`) into positive seconds.
+fn duration_secs_from_ms(value: Option<&Value>) -> Option<f64> {
+    let millis = match value? {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => text.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (millis.is_finite() && millis > 0.0).then(|| millis / 1000.0)
+}
+
 fn parse_song(song: &serde_json::Map<String, Value>) -> Option<NeteaseCandidate> {
     let title = string_field(song, &["name", "title"])?;
     let artist = joined_artists(song);
@@ -1631,16 +1655,24 @@ fn parse_song(song: &serde_json::Map<String, Value>) -> Option<NeteaseCandidate>
 
     let release_value = album
         .and_then(|album| {
-            ["publishTime", "publish_time", "releaseDate", "release_date", "year"]
-                .iter()
-                .find_map(|key| album.get(*key))
+            [
+                "publishTime",
+                "publish_time",
+                "releaseDate",
+                "release_date",
+                "year",
+            ]
+            .iter()
+            .find_map(|key| album.get(*key))
         })
         .or_else(|| {
             ["publishTime", "publish_time", "releaseDate", "release_date"]
                 .iter()
                 .find_map(|key| song.get(*key))
         });
-    let year = release_value.and_then(format_release_date).unwrap_or_default();
+    let year = release_value
+        .and_then(format_release_date)
+        .unwrap_or_default();
 
     let track = format_number_field(
         number_like(
@@ -1662,7 +1694,11 @@ fn parse_song(song: &serde_json::Map<String, Value>) -> Option<NeteaseCandidate>
                 .iter()
                 .find_map(|key| song.get(*key)),
         ),
-        number_like(["discCount", "disc_count", "discTotal"].iter().find_map(|key| song.get(*key))),
+        number_like(
+            ["discCount", "disc_count", "discTotal"]
+                .iter()
+                .find_map(|key| song.get(*key)),
+        ),
         true,
     );
 
@@ -1670,17 +1706,27 @@ fn parse_song(song: &serde_json::Map<String, Value>) -> Option<NeteaseCandidate>
         .map(str::to_string)
         .or_else(|| {
             let tags = names_from(song.get("genres").or_else(|| song.get("tags")));
-            if tags.is_empty() { None } else { Some(tags.join(" / ")) }
+            if tags.is_empty() {
+                None
+            } else {
+                Some(tags.join(" / "))
+            }
         })
         .unwrap_or_default();
 
     let cover_url = search_cover_url(song, album);
     let song_id = detail_song_id(song);
-    let detail_song_id = if cover_url.is_none() { song_id.clone() } else { None };
+    let detail_song_id = if cover_url.is_none() {
+        song_id.clone()
+    } else {
+        None
+    };
+    let duration_secs = duration_secs_from_ms(song.get("duration").or_else(|| song.get("dt")));
 
     Some(NeteaseCandidate {
         detail_song_id,
         song_id,
+        duration_secs,
         outcome: LookupOutcome {
             title: title.to_string(),
             artist,
@@ -1711,18 +1757,20 @@ fn candidates_from_search_value(
     let candidates: Vec<NeteaseCandidate> = songs
         .iter()
         .filter_map(Value::as_object)
-        .filter_map(|song| parse_song(song).map(|mut candidate| {
-            if candidate.outcome.title.is_empty() {
-                candidate.outcome.title = title.to_string();
-            }
-            if candidate.outcome.artist.is_empty() {
-                candidate.outcome.artist = artist.to_string();
-            }
-            if candidate.outcome.album_artist.is_empty() {
-                candidate.outcome.album_artist = candidate.outcome.artist.clone();
-            }
-            candidate
-        }))
+        .filter_map(|song| {
+            parse_song(song).map(|mut candidate| {
+                if candidate.outcome.title.is_empty() {
+                    candidate.outcome.title = title.to_string();
+                }
+                if candidate.outcome.artist.is_empty() {
+                    candidate.outcome.artist = artist.to_string();
+                }
+                if candidate.outcome.album_artist.is_empty() {
+                    candidate.outcome.album_artist = candidate.outcome.artist.clone();
+                }
+                candidate
+            })
+        })
         .collect();
     if candidates.is_empty() {
         return Err(NeteaseError::NoMatch(format!(
@@ -1776,8 +1824,12 @@ mod tests {
     }
 
     fn logo_png() -> Vec<u8> {
-        std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets").join("TagTune.png"))
-            .unwrap()
+        std::fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join("TagTune.png"),
+        )
+        .unwrap()
     }
 
     fn parse_query(query: &str) -> BTreeMap<String, String> {
@@ -1838,7 +1890,10 @@ mod tests {
     fn signing_string_sorts_keys_and_keeps_raw_values() {
         let mut params: BTreeMap<&str, String> = BTreeMap::new();
         params.insert("timestamp", "1700000000000".into());
-        params.insert("bizContent", r#"{"keyword":"乌鸦 许嵩","limit":10,"offset":0}"#.into());
+        params.insert(
+            "bizContent",
+            r#"{"keyword":"乌鸦 许嵩","limit":10,"offset":0}"#.into(),
+        );
         params.insert("appId", "app-123".into());
         params.insert("signType", "RSA_SHA256".into());
         params.insert("accessToken", "token+with/slash=".into());
@@ -1858,7 +1913,11 @@ mod tests {
         let signature_bytes = BASE64.decode(signature).unwrap();
         let verifier = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, public_key);
         verifier.verify(data, &signature_bytes).unwrap();
-        assert!(verifier.verify(b"appId=test&timestamp=1", &signature_bytes).is_err());
+        assert!(
+            verifier
+                .verify(b"appId=test&timestamp=1", &signature_bytes)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1874,24 +1933,48 @@ mod tests {
                 .join("\n")
         );
         assert_eq!(decode_private_key(&pem).unwrap(), der);
-        let escaped = format!("-----BEGIN PRIVATE KEY-----\\n{TEST_PRIVATE_KEY}\\n-----END PRIVATE KEY-----");
+        let escaped =
+            format!("-----BEGIN PRIVATE KEY-----\\n{TEST_PRIVATE_KEY}\\n-----END PRIVATE KEY-----");
         assert_eq!(decode_private_key(&escaped).unwrap(), der);
-        assert!(matches!(decode_private_key("not base64!!"), Err(NeteaseError::InvalidConfig(_))));
         assert!(matches!(
-            decode_private_key("-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----"),
+            decode_private_key("not base64!!"),
             Err(NeteaseError::InvalidConfig(_))
         ));
-        assert!(matches!(validate_private_key("AAAA"), Err(NeteaseError::InvalidConfig(_))));
+        assert!(matches!(
+            decode_private_key(
+                "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----"
+            ),
+            Err(NeteaseError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            validate_private_key("AAAA"),
+            Err(NeteaseError::InvalidConfig(_))
+        ));
     }
 
     #[test]
     fn formats_release_dates_in_china_time() {
         // 2021-05-14 00:00:00 +08:00 == 2021-05-13 16:00:00 UTC.
-        assert_eq!(date_from_timestamp(1_620_921_600_000).as_deref(), Some("2021-05-14"));
-        assert_eq!(date_from_timestamp(1_620_921_600).as_deref(), Some("2021-05-14"));
-        assert_eq!(format_release_date(&json!("2021-05-14")).as_deref(), Some("2021-05-14"));
-        assert_eq!(format_release_date(&json!("2021-05-14T00:00:00+08:00")).as_deref(), Some("2021-05-14"));
-        assert_eq!(format_release_date(&json!("2021-05-14 00:00:00")).as_deref(), Some("2021-05-14"));
+        assert_eq!(
+            date_from_timestamp(1_620_921_600_000).as_deref(),
+            Some("2021-05-14")
+        );
+        assert_eq!(
+            date_from_timestamp(1_620_921_600).as_deref(),
+            Some("2021-05-14")
+        );
+        assert_eq!(
+            format_release_date(&json!("2021-05-14")).as_deref(),
+            Some("2021-05-14")
+        );
+        assert_eq!(
+            format_release_date(&json!("2021-05-14T00:00:00+08:00")).as_deref(),
+            Some("2021-05-14")
+        );
+        assert_eq!(
+            format_release_date(&json!("2021-05-14 00:00:00")).as_deref(),
+            Some("2021-05-14")
+        );
         assert_eq!(format_release_date(&json!(0)), None);
     }
 
@@ -1936,7 +2019,10 @@ mod tests {
         assert_eq!(candidates[0].outcome.album, "旧专辑");
 
         let parsed = &candidates[1];
-        assert_eq!(parsed.cover_url.as_deref(), Some("http://p1.music.126.net/cover.jpg?param=1200y1200"));
+        assert_eq!(
+            parsed.cover_url.as_deref(),
+            Some("http://p1.music.126.net/cover.jpg?param=1200y1200")
+        );
         let outcome = &parsed.outcome;
         assert_eq!(outcome.title, "乌鸦");
         assert_eq!(outcome.artist, "许嵩 / Guest");
@@ -1948,6 +2034,16 @@ mod tests {
         assert_eq!(outcome.genre, "Mandopop");
         assert!(outcome.cover.is_none());
         assert!(outcome.cover_error.is_none());
+    }
+
+    #[test]
+    fn converts_netease_millisecond_durations_to_positive_seconds() {
+        assert_eq!(duration_secs_from_ms(Some(&json!(204500))), Some(204.5));
+        assert_eq!(duration_secs_from_ms(Some(&json!("180000"))), Some(180.0));
+        assert_eq!(duration_secs_from_ms(Some(&json!(0))), None);
+        assert_eq!(duration_secs_from_ms(Some(&json!(-1000))), None);
+        assert_eq!(duration_secs_from_ms(Some(&json!("bad"))), None);
+        assert_eq!(duration_secs_from_ms(None), None);
     }
 
     #[test]
@@ -1987,7 +2083,11 @@ mod tests {
             first.cover_url.as_deref(),
             Some("http://p1.music.126.net/real-cover.jpg?param=1200y1200")
         );
-        assert_eq!(first.detail_song_id.as_deref(), None, "a cover URL means no detail call is needed");
+        assert_eq!(
+            first.detail_song_id.as_deref(),
+            None,
+            "a cover URL means no detail call is needed"
+        );
         assert_eq!(candidates[1].cover_url, None);
         assert_eq!(
             candidates[1].detail_song_id.as_deref(),
@@ -2013,7 +2113,10 @@ mod tests {
             }
         });
         let parsed = outcome_from_search_value(&data, "Song Artist", "Song", "Artist A").unwrap();
-        assert_eq!(parsed.cover_url.as_deref(), Some("https://p2.music.126.net/a.jpg?x=1&param=1200y1200"));
+        assert_eq!(
+            parsed.cover_url.as_deref(),
+            Some("https://p2.music.126.net/a.jpg?x=1&param=1200y1200")
+        );
         let outcome = &parsed.outcome;
         assert_eq!(outcome.artist, "Artist A / Artist B");
         assert_eq!(outcome.album, "Album");
@@ -2022,9 +2125,16 @@ mod tests {
         assert_eq!(outcome.track, "3");
         assert_eq!(outcome.disc, "2");
 
-        let empty = outcome_from_search_value(&json!({"songs": []}), "乌鸦 许嵩", "乌鸦", "许嵩").unwrap_err();
+        let empty = outcome_from_search_value(&json!({"songs": []}), "乌鸦 许嵩", "乌鸦", "许嵩")
+            .unwrap_err();
         assert!(matches!(empty, NeteaseError::NoMatch(_)));
-        let missing = outcome_from_search_value(&json!({"data": {"records": [{"name": "Only Title"}]}}), "Only Title", "Only Title", "").unwrap();
+        let missing = outcome_from_search_value(
+            &json!({"data": {"records": [{"name": "Only Title"}]}}),
+            "Only Title",
+            "Only Title",
+            "",
+        )
+        .unwrap();
         assert_eq!(missing.outcome.title, "Only Title");
         assert_eq!(missing.outcome.album, "");
         assert_eq!(missing.outcome.album_artist, "");
@@ -2057,7 +2167,9 @@ mod tests {
             let prefix = format!("{}:", name.to_ascii_lowercase());
             self.headers.lines().find_map(|line| {
                 let lower = line.to_ascii_lowercase();
-                lower.strip_prefix(&prefix).map(|value| value.trim().to_string())
+                lower
+                    .strip_prefix(&prefix)
+                    .map(|value| value.trim().to_string())
             })
         }
     }
@@ -2096,7 +2208,9 @@ mod tests {
         handles: Mutex<Vec<thread::JoinHandle<()>>>,
     }
 
-    fn start_mock_server(responder: impl Fn(&CapturedRequest) -> MockResponse + Send + Sync + 'static) -> (String, Arc<MockState>) {
+    fn start_mock_server(
+        responder: impl Fn(&CapturedRequest) -> MockResponse + Send + Sync + 'static,
+    ) -> (String, Arc<MockState>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2123,7 +2237,9 @@ mod tests {
                         });
                         server_state.handles.lock().unwrap().push(handle);
                     }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
                     Err(_) => break,
                 }
             }
@@ -2151,7 +2267,9 @@ mod tests {
                 Ok(0) => return None,
                 Ok(n) => {
                     bytes.extend_from_slice(&buf[..n]);
-                    if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    if let Some(position) =
+                        bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
                         break position + 4;
                     }
                 }
@@ -2205,7 +2323,12 @@ mod tests {
     }
 
     fn assert_common_headers(request: &CapturedRequest) {
-        assert_eq!(request.header("user-agent").as_deref(), Some(USER_AGENT), "{:?}", request.headers);
+        assert_eq!(
+            request.header("user-agent").as_deref(),
+            Some(USER_AGENT),
+            "{:?}",
+            request.headers
+        );
         assert_eq!(request.header("referer").as_deref(), Some(REFERER));
     }
 
@@ -2213,10 +2336,22 @@ mod tests {
         assert_eq!(request.method, "GET");
         let query = request.query();
         assert_eq!(query.get("appId").map(String::as_str), Some("app-test"));
-        assert_eq!(query.get("signType").map(String::as_str), Some("RSA_SHA256"));
-        assert_eq!(query.get("accessToken").map(String::as_str), Some("user-token"));
-        assert_eq!(query.get("timestamp").map(String::as_str), Some("1700000000123"));
-        assert!(verify_signature(&query), "query signature should verify: {query:?}");
+        assert_eq!(
+            query.get("signType").map(String::as_str),
+            Some("RSA_SHA256")
+        );
+        assert_eq!(
+            query.get("accessToken").map(String::as_str),
+            Some("user-token")
+        );
+        assert_eq!(
+            query.get("timestamp").map(String::as_str),
+            Some("1700000000123")
+        );
+        assert!(
+            verify_signature(&query),
+            "query signature should verify: {query:?}"
+        );
         let device: Value = serde_json::from_str(query.get("device").expect("device")).unwrap();
         assert_eq!(device["deviceType"], "openapi");
         assert_eq!(device["os"], "ncmcli");
@@ -2236,7 +2371,10 @@ mod tests {
                 if request.path() == SEARCH_PATH {
                     MockResponse::json(format!(
                         r#"{{"code":200,"message":"","data":{{"songs":[{{"originalId":1,"name":"乌鸦","visible":true,"artists":[{{"name":"许嵩"}},{{"name":"Guest"}}],"album":{{"name":"呼吸之野","coverImgUrl":"{}/cover.png","publishTime":1620921600000}},"trackNumber":1,"trackCount":10,"disc":"1"}}]}}}}"#,
-                        request.header("host").map(|host| format!("http://{host}")).unwrap_or_default()
+                        request
+                            .header("host")
+                            .map(|host| format!("http://{host}"))
+                            .unwrap_or_default()
                     ))
                 } else if request.path() == "/cover.png" {
                     MockResponse::png(png.clone())
@@ -2269,7 +2407,11 @@ mod tests {
         assert_eq!(outcome.year, "2021-05-14");
         assert_eq!(outcome.track, "1/10");
         assert_eq!(outcome.disc, "1");
-        assert!(outcome.cover_error.is_none(), "cover error: {:?}", outcome.cover_error);
+        assert!(
+            outcome.cover_error.is_none(),
+            "cover error: {:?}",
+            outcome.cover_error
+        );
         let cover = outcome.cover.expect("cover downloaded");
         assert_eq!(cover.mime, "image/png");
         assert_eq!(cover.data, png);
@@ -2279,13 +2421,18 @@ mod tests {
         let search = &requests[0];
         assert_common_headers(search);
         let query = assert_signed_query(search);
-        let biz: Value = serde_json::from_str(query.get("bizContent").expect("bizContent")).unwrap();
+        let biz: Value =
+            serde_json::from_str(query.get("bizContent").expect("bizContent")).unwrap();
         // NetEase search uses the song title only and requests one page of 10 candidates.
         assert_eq!(biz, json!({"keyword": "乌鸦", "limit": 10, "offset": 0}));
         let cover_request = &requests[1];
         assert_eq!(cover_request.method, "GET");
         assert_eq!(cover_request.path(), "/cover.png");
-        assert!(cover_request.target.contains("param=1200y1200"), "{}", cover_request.target);
+        assert!(
+            cover_request.target.contains("param=1200y1200"),
+            "{}",
+            cover_request.target
+        );
         assert_common_headers(cover_request);
     }
 
@@ -2343,10 +2490,20 @@ mod tests {
         assert_eq!(detail.path(), SONG_DETAIL_PATH);
         assert_common_headers(detail);
         let query = detail.query();
-        assert_eq!(query.get("accessToken").map(String::as_str), Some("user-token"));
-        assert_eq!(query.get("timestamp").map(String::as_str), Some("1700000000124"));
-        assert!(verify_signature(&query), "detail signature should verify: {query:?}");
-        let biz: Value = serde_json::from_str(query.get("bizContent").expect("bizContent")).unwrap();
+        assert_eq!(
+            query.get("accessToken").map(String::as_str),
+            Some("user-token")
+        );
+        assert_eq!(
+            query.get("timestamp").map(String::as_str),
+            Some("1700000000124")
+        );
+        assert!(
+            verify_signature(&query),
+            "detail signature should verify: {query:?}"
+        );
+        let biz: Value =
+            serde_json::from_str(query.get("bizContent").expect("bizContent")).unwrap();
         assert_eq!(biz["songId"], "A35745BCDE7CB89FC94A63B81A7D4262");
         assert!(biz.get("withUrl").is_some());
     }
@@ -2441,7 +2598,11 @@ mod tests {
         );
         assert_eq!(requests[0].path(), SEARCH_PATH);
         assert_eq!(requests[1].path(), "/live.png");
-        assert!(requests[1].target.contains("param=500y500"), "{}", requests[1].target);
+        assert!(
+            requests[1].target.contains("param=500y500"),
+            "{}",
+            requests[1].target
+        );
         assert_eq!(requests[2].path(), SONG_DETAIL_PATH);
         assert_eq!(requests[3].path(), "/selected.png");
     }
@@ -2488,9 +2649,13 @@ mod tests {
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         let query = requests[0].query();
-        assert_eq!(query.get("timestamp").map(String::as_str), Some("1700000000100"));
+        assert_eq!(
+            query.get("timestamp").map(String::as_str),
+            Some("1700000000100")
+        );
         assert!(verify_signature(&query));
-        let biz: Value = serde_json::from_str(query.get("bizContent").expect("bizContent")).unwrap();
+        let biz: Value =
+            serde_json::from_str(query.get("bizContent").expect("bizContent")).unwrap();
         assert_eq!(biz, json!({"keyword": "乌鸦", "limit": 10, "offset": 10}));
     }
 
@@ -2514,10 +2679,25 @@ mod tests {
     #[test]
     fn search_maps_login_and_business_errors() {
         for (body, expected) in [
-            (r#"{"code":301,"message":"用户未授权当前接口"}"#, NeteaseError::LoginRequired),
-            (r#"{"code":2509,"msg":"缺少accessToken参数"}"#, NeteaseError::LoginRequired),
-            (r#"{"code":300,"message":"应用未授权当前接口"}"#, NeteaseError::NotAuthorized("应用未授权当前接口".into())),
-            (r#"{"code":1402,"message":"非法sign参数"}"#, NeteaseError::Api { code: 1402, message: "非法sign参数".into() }),
+            (
+                r#"{"code":301,"message":"用户未授权当前接口"}"#,
+                NeteaseError::LoginRequired,
+            ),
+            (
+                r#"{"code":2509,"msg":"缺少accessToken参数"}"#,
+                NeteaseError::LoginRequired,
+            ),
+            (
+                r#"{"code":300,"message":"应用未授权当前接口"}"#,
+                NeteaseError::NotAuthorized("应用未授权当前接口".into()),
+            ),
+            (
+                r#"{"code":1402,"message":"非法sign参数"}"#,
+                NeteaseError::Api {
+                    code: 1402,
+                    message: "非法sign参数".into(),
+                },
+            ),
         ] {
             let (base, server) = start_mock_server(move |_| MockResponse::json(body));
             let result = search_song_with(
@@ -2599,7 +2779,7 @@ mod tests {
         .to_string();
         let (base, server) = start_mock_server(move |request| match request.path() {
             SEARCH_PATH => MockResponse::json(
-                r#"{"code":200,"message":"","data":{"songs":[{"originalId":1,"songId":"SONG-HEX-1","name":"乌鸦","visible":true,"artists":[{"name":"许嵩"}],"album":{"name":"呼吸之野"},"trackNumber":1,"trackCount":10}]}}"#,
+                r#"{"code":200,"message":"","data":{"songs":[{"originalId":1,"songId":"SONG-HEX-1","name":"乌鸦","visible":true,"duration":263000,"artists":[{"name":"许嵩"}],"album":{"name":"呼吸之野"},"trackNumber":1,"trackCount":10}]}}"#,
             ),
             LYRIC_PATH => MockResponse::json(lyric_body.clone()),
             _ => MockResponse {
@@ -2628,7 +2808,7 @@ mod tests {
         assert_eq!(hit.title, "乌鸦");
         assert_eq!(hit.artist, "许嵩");
         assert_eq!(hit.album, "呼吸之野");
-        assert_eq!(hit.duration_secs, None);
+        assert_eq!(hit.duration_secs, Some(263.0));
         assert_eq!(hit.lyrics, "[00:00.00]第一行\n[00:10.00]第二行");
 
         let requests = server.requests.lock().unwrap();
@@ -2645,10 +2825,22 @@ mod tests {
         assert_common_headers(&requests[0]);
 
         let lyric_query = requests[1].query();
-        assert_eq!(lyric_query.get("appId").map(String::as_str), Some("app-test"));
-        assert_eq!(lyric_query.get("accessToken").map(String::as_str), Some("user-token"));
-        assert_eq!(lyric_query.get("timestamp").map(String::as_str), Some("1700000000124"));
-        assert!(verify_signature(&lyric_query), "lyric signature should verify: {lyric_query:?}");
+        assert_eq!(
+            lyric_query.get("appId").map(String::as_str),
+            Some("app-test")
+        );
+        assert_eq!(
+            lyric_query.get("accessToken").map(String::as_str),
+            Some("user-token")
+        );
+        assert_eq!(
+            lyric_query.get("timestamp").map(String::as_str),
+            Some("1700000000124")
+        );
+        assert!(
+            verify_signature(&lyric_query),
+            "lyric signature should verify: {lyric_query:?}"
+        );
         let lyric_biz: Value =
             serde_json::from_str(lyric_query.get("bizContent").expect("bizContent")).unwrap();
         assert_eq!(lyric_biz, json!({ "songId": "SONG-HEX-1" }));
@@ -2667,9 +2859,9 @@ mod tests {
                     serde_json::from_str(query.get("bizContent").map(String::as_str).unwrap_or(""))
                         .unwrap_or(Value::Null);
                 match biz.get("songId").and_then(Value::as_str) {
-                    Some("SONG-1") => MockResponse::json(
-                        r#"{"code":200,"data":{"noLyric":true,"lyric":""}}"#,
-                    ),
+                    Some("SONG-1") => {
+                        MockResponse::json(r#"{"code":200,"data":{"noLyric":true,"lyric":""}}"#)
+                    }
                     _ => MockResponse::json(
                         r#"{"code":200,"data":{"noLyric":false,"lyric":"[00:00.00]暂无歌词"}}"#,
                     ),
@@ -2716,12 +2908,28 @@ mod tests {
         let (base, server) = start_mock_server(|_| MockResponse::json("{}"));
         let agent = test_agent();
         let err = search_song_with(
-            &agent, &base, "app-test", TEST_PRIVATE_KEY, "ncmcli_0123456789abcdef01234567", "", "t", "a", 1,
+            &agent,
+            &base,
+            "app-test",
+            TEST_PRIVATE_KEY,
+            "ncmcli_0123456789abcdef01234567",
+            "",
+            "t",
+            "a",
+            1,
         )
         .unwrap_err();
         assert_eq!(err, NeteaseError::LoginRequired);
         let err = search_song_with(
-            &agent, &base, "app-test", "not-a-key", "ncmcli_0123456789abcdef01234567", "token", "t", "a", 1,
+            &agent,
+            &base,
+            "app-test",
+            "not-a-key",
+            "ncmcli_0123456789abcdef01234567",
+            "token",
+            "t",
+            "a",
+            1,
         )
         .unwrap_err();
         assert!(matches!(err, NeteaseError::InvalidConfig(_)));
@@ -2744,9 +2952,13 @@ mod tests {
                 let mut count = poll_counter.lock().unwrap();
                 *count += 1;
                 let body = match *count {
-                    1 => r#"{"code":200,"data":{"accessToken":null,"status":801,"msg":"等待扫码"}}"#,
+                    1 => {
+                        r#"{"code":200,"data":{"accessToken":null,"status":801,"msg":"等待扫码"}}"#
+                    }
                     2 => r#"{"code":200,"data":{"accessToken":null,"status":802,"msg":"已扫码"}}"#,
-                    _ => r#"{"code":200,"data":{"status":803,"msg":"登录成功","accessToken":{"accessToken":"user-token","refreshToken":"user-refresh","expireTime":86400}}}"#,
+                    _ => {
+                        r#"{"code":200,"data":{"status":803,"msg":"登录成功","accessToken":{"accessToken":"user-token","refreshToken":"user-refresh","expireTime":86400}}}"#
+                    }
                 };
                 MockResponse::json(body)
             }
@@ -2758,23 +2970,52 @@ mod tests {
         });
         let agent = test_agent();
         let device_id = "ncmcli_0123456789abcdef01234567";
-        let login = start_qr_login_with(&agent, &base, "app-test", TEST_PRIVATE_KEY, device_id, 1_700_000_000_000).unwrap();
+        let login = start_qr_login_with(
+            &agent,
+            &base,
+            "app-test",
+            TEST_PRIVATE_KEY,
+            device_id,
+            1_700_000_000_000,
+        )
+        .unwrap();
         assert_eq!(login.url, "https://163cn.tv/test");
         assert_eq!(login.uni_key, "uni-key-1");
         assert_eq!(login.anonymous_token, "anon-token");
 
         let waiting = poll_qr_login_with(
-            &agent, &base, "app-test", TEST_PRIVATE_KEY, device_id, &login.anonymous_token, &login.uni_key, 1_700_000_001_000,
+            &agent,
+            &base,
+            "app-test",
+            TEST_PRIVATE_KEY,
+            device_id,
+            &login.anonymous_token,
+            &login.uni_key,
+            1_700_000_001_000,
         )
         .unwrap();
         assert_eq!(waiting, QrPoll::Waiting);
         let scanned = poll_qr_login_with(
-            &agent, &base, "app-test", TEST_PRIVATE_KEY, device_id, &login.anonymous_token, &login.uni_key, 1_700_000_003_000,
+            &agent,
+            &base,
+            "app-test",
+            TEST_PRIVATE_KEY,
+            device_id,
+            &login.anonymous_token,
+            &login.uni_key,
+            1_700_000_003_000,
         )
         .unwrap();
         assert_eq!(scanned, QrPoll::Scanned);
         let confirmed = poll_qr_login_with(
-            &agent, &base, "app-test", TEST_PRIVATE_KEY, device_id, &login.anonymous_token, &login.uni_key, 1_700_000_005_000,
+            &agent,
+            &base,
+            "app-test",
+            TEST_PRIVATE_KEY,
+            device_id,
+            &login.anonymous_token,
+            &login.uni_key,
+            1_700_000_005_000,
         )
         .unwrap();
         assert_eq!(
@@ -2802,9 +3043,16 @@ mod tests {
             login_request.headers
         );
         assert_common_headers(login_request);
-        let login_body: BTreeMap<String, Value> = serde_json::from_slice(&login_request.body).unwrap();
-        assert_eq!(login_body.get("appId").and_then(Value::as_str), Some("app-test"));
-        assert_eq!(login_body.get("signType").and_then(Value::as_str), Some("RSA_SHA256"));
+        let login_body: BTreeMap<String, Value> =
+            serde_json::from_slice(&login_request.body).unwrap();
+        assert_eq!(
+            login_body.get("appId").and_then(Value::as_str),
+            Some("app-test")
+        );
+        assert_eq!(
+            login_body.get("signType").and_then(Value::as_str),
+            Some("RSA_SHA256")
+        );
         assert_eq!(
             login_body.get("bizContent").and_then(Value::as_str),
             Some(r#"{"clientId":"app-test"}"#)
@@ -2814,7 +3062,10 @@ mod tests {
             .iter()
             .filter_map(|(key, value)| value.as_str().map(|text| (key.clone(), text.to_string())))
             .collect();
-        assert!(verify_signature(&login_flat), "login signature should verify: {login_flat:?}");
+        assert!(
+            verify_signature(&login_flat),
+            "login signature should verify: {login_flat:?}"
+        );
 
         // QR create: signed GET without user token.
         let qr_request = &requests[1];
@@ -2831,7 +3082,10 @@ mod tests {
         let poll_request = &requests[2];
         assert_eq!(poll_request.method, "GET");
         let poll_query = poll_request.query();
-        assert_eq!(poll_query.get("accessToken").map(String::as_str), Some("anon-token"));
+        assert_eq!(
+            poll_query.get("accessToken").map(String::as_str),
+            Some("anon-token")
+        );
         assert_eq!(
             poll_query.get("bizContent").map(String::as_str),
             Some(r#"{"key":"uni-key-1","clientId":"app-test"}"#)
@@ -2843,21 +3097,39 @@ mod tests {
     #[test]
     fn qr_login_reports_expired_and_missing_token_as_login_required() {
         let (base, server) = start_mock_server(|request| match request.path() {
-            QR_POLL_PATH => MockResponse::json(r#"{"code":200,"data":{"status":800,"msg":"二维码已过期"}}"#),
+            QR_POLL_PATH => {
+                MockResponse::json(r#"{"code":200,"data":{"status":800,"msg":"二维码已过期"}}"#)
+            }
             _ => MockResponse::json(r#"{"code":2509,"message":"缺少accessToken参数"}"#),
         });
         let agent = test_agent();
         let device_id = "ncmcli_0123456789abcdef01234567";
         let expired = poll_qr_login_with(
-            &agent, &base, "app-test", TEST_PRIVATE_KEY, device_id, "anon-token", "uni-key", 1,
+            &agent,
+            &base,
+            "app-test",
+            TEST_PRIVATE_KEY,
+            device_id,
+            "anon-token",
+            "uni-key",
+            1,
         )
         .unwrap();
         assert_eq!(expired, QrPoll::Expired);
         stop_mock_server(&server);
 
-        let (base, server) = start_mock_server(|_| MockResponse::json(r#"{"code":2509,"message":"缺少accessToken参数"}"#));
+        let (base, server) = start_mock_server(|_| {
+            MockResponse::json(r#"{"code":2509,"message":"缺少accessToken参数"}"#)
+        });
         let err = poll_qr_login_with(
-            &agent, &base, "app-test", TEST_PRIVATE_KEY, device_id, "anon-token", "uni-key", 1,
+            &agent,
+            &base,
+            "app-test",
+            TEST_PRIVATE_KEY,
+            device_id,
+            "anon-token",
+            "uni-key",
+            1,
         )
         .unwrap_err();
         stop_mock_server(&server);
@@ -2883,7 +3155,10 @@ mod tests {
         assert!(session.is_valid_for("app-test", 1_000_000));
         assert!(session.is_valid_for(" app-test ", 1_000_000));
         assert!(!session.is_valid_for("other-app", 1_000_000));
-        assert!(!session.is_valid_for("app-test", 1_950_000), "expires within the safety margin");
+        assert!(
+            !session.is_valid_for("app-test", 1_950_000),
+            "expires within the safety margin"
+        );
         assert!(!session.is_valid_for("app-test", 2_000_000));
         let mut anonymous = session.clone();
         anonymous.user_session = false;
@@ -2902,7 +3177,10 @@ mod tests {
         let generated = generate_device_id();
         assert!(valid_device_id(&generated), "{generated}");
         assert_eq!(generated.len(), 31);
-        let mut session = NeteaseSession { device_id: "bad".into(), ..Default::default() };
+        let mut session = NeteaseSession {
+            device_id: "bad".into(),
+            ..Default::default()
+        };
         assert!(session.ensure_device_id());
         assert!(valid_device_id(&session.device_id));
         let existing = session.device_id.clone();
@@ -2921,15 +3199,29 @@ mod tests {
     #[ignore = "requires NetEase credentials and network access"]
     fn live_qr_login_smoke() {
         let app_id = std::env::var("TAG_TUNE_NETEASE_APP_ID").expect("TAG_TUNE_NETEASE_APP_ID");
-        let private_key = std::env::var("TAG_TUNE_NETEASE_PRIVATE_KEY").expect("TAG_TUNE_NETEASE_PRIVATE_KEY");
+        let private_key =
+            std::env::var("TAG_TUNE_NETEASE_PRIVATE_KEY").expect("TAG_TUNE_NETEASE_PRIVATE_KEY");
         let mut session = NeteaseSession::default();
         session.ensure_device_id();
-        let login = start_qr_login(&app_id, &private_key, &session.device_id).expect("QR login start");
+        let login =
+            start_qr_login(&app_id, &private_key, &session.device_id).expect("QR login start");
         assert!(login.url.starts_with("https://"), "url: {}", login.url);
         assert!(!login.uni_key.is_empty());
-        let poll = poll_qr_login(&app_id, &private_key, &session.device_id, &login.anonymous_token, &login.uni_key)
-            .expect("QR poll");
-        assert!(matches!(poll, QrPoll::Waiting | QrPoll::Scanned | QrPoll::Expired | QrPoll::Confirmed(_)), "{poll:?}");
+        let poll = poll_qr_login(
+            &app_id,
+            &private_key,
+            &session.device_id,
+            &login.anonymous_token,
+            &login.uni_key,
+        )
+        .expect("QR poll");
+        assert!(
+            matches!(
+                poll,
+                QrPoll::Waiting | QrPoll::Scanned | QrPoll::Expired | QrPoll::Confirmed(_)
+            ),
+            "{poll:?}"
+        );
     }
 
     /// Live search smoke test. Requires environment variables:
@@ -2940,9 +3232,12 @@ mod tests {
     #[ignore = "requires NetEase credentials, a user access token and network access"]
     fn live_search_smoke() {
         let app_id = std::env::var("TAG_TUNE_NETEASE_APP_ID").expect("TAG_TUNE_NETEASE_APP_ID");
-        let private_key = std::env::var("TAG_TUNE_NETEASE_PRIVATE_KEY").expect("TAG_TUNE_NETEASE_PRIVATE_KEY");
-        let access_token = std::env::var("TAG_TUNE_NETEASE_ACCESS_TOKEN").expect("TAG_TUNE_NETEASE_ACCESS_TOKEN");
-        let device_id = std::env::var("TAG_TUNE_NETEASE_DEVICE_ID").unwrap_or_else(|_| generate_device_id());
+        let private_key =
+            std::env::var("TAG_TUNE_NETEASE_PRIVATE_KEY").expect("TAG_TUNE_NETEASE_PRIVATE_KEY");
+        let access_token =
+            std::env::var("TAG_TUNE_NETEASE_ACCESS_TOKEN").expect("TAG_TUNE_NETEASE_ACCESS_TOKEN");
+        let device_id =
+            std::env::var("TAG_TUNE_NETEASE_DEVICE_ID").unwrap_or_else(|_| generate_device_id());
         let page = search_candidates(
             &app_id,
             &private_key,
@@ -2956,8 +3251,16 @@ mod tests {
         let candidates = page.candidates;
         assert!(!candidates.is_empty(), "no NetEase candidates");
         assert_eq!(candidates.len(), SEARCH_PAGE_SIZE as usize);
-        assert!(page.total > candidates.len(), "expected a larger total: {}", page.total);
-        println!("NetEase page total={} candidates={}:", page.total, candidates.len());
+        assert!(
+            page.total > candidates.len(),
+            "expected a larger total: {}",
+            page.total
+        );
+        println!(
+            "NetEase page total={} candidates={}:",
+            page.total,
+            candidates.len()
+        );
         for (index, candidate) in candidates.iter().enumerate() {
             let outcome = &candidate.outcome;
             println!(
@@ -2974,7 +3277,10 @@ mod tests {
             })
             .expect("expected a 乌鸦 / 许嵩 / 呼吸之野 candidate");
         let thumbnail = fetch_thumbnail(&candidates[chosen_index]);
-        assert!(thumbnail.is_some(), "expected a picker thumbnail for the chosen candidate");
+        assert!(
+            thumbnail.is_some(),
+            "expected a picker thumbnail for the chosen candidate"
+        );
         let outcome = resolve_candidate(
             &app_id,
             &private_key,
@@ -2984,9 +3290,21 @@ mod tests {
         )
         .expect("resolve chosen NetEase candidate");
         assert_eq!(outcome.title, "乌鸦");
-        assert!(outcome.artist.contains("许嵩"), "artist: {}", outcome.artist);
-        assert!(outcome.album.contains("呼吸之野"), "album: {}", outcome.album);
-        assert!(outcome.cover.is_some(), "cover error: {:?}", outcome.cover_error);
+        assert!(
+            outcome.artist.contains("许嵩"),
+            "artist: {}",
+            outcome.artist
+        );
+        assert!(
+            outcome.album.contains("呼吸之野"),
+            "album: {}",
+            outcome.album
+        );
+        assert!(
+            outcome.cover.is_some(),
+            "cover error: {:?}",
+            outcome.cover_error
+        );
         let cover = outcome.cover.as_ref().expect("cover");
         println!(
             "Resolved candidate [{chosen_index}]: {} — {} | album: {} | cover: {} ({} bytes)",

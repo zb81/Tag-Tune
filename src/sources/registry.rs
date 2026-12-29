@@ -73,36 +73,28 @@ impl SourceRegistry {
     pub fn metadata(&self, id: &SourceId) -> Option<&dyn MetadataProvider> {
         self.entries
             .iter()
-            .find(|entry| {
-                &entry.descriptor.id == id && entry.descriptor.capabilities.metadata
-            })
+            .find(|entry| &entry.descriptor.id == id && entry.descriptor.capabilities.metadata)
             .and_then(|entry| entry.metadata.as_deref())
     }
 
     pub fn metadata_arc(&self, id: &SourceId) -> Option<Arc<dyn MetadataProvider>> {
         self.entries
             .iter()
-            .find(|entry| {
-                &entry.descriptor.id == id && entry.descriptor.capabilities.metadata
-            })
+            .find(|entry| &entry.descriptor.id == id && entry.descriptor.capabilities.metadata)
             .and_then(|entry| entry.metadata.clone())
     }
 
     pub fn lyrics(&self, id: &SourceId) -> Option<&dyn LyricProvider> {
         self.entries
             .iter()
-            .find(|entry| {
-                &entry.descriptor.id == id && entry.descriptor.capabilities.lyrics
-            })
+            .find(|entry| &entry.descriptor.id == id && entry.descriptor.capabilities.lyrics)
             .and_then(|entry| entry.lyrics.as_deref())
     }
 
     pub fn lyrics_arc(&self, id: &SourceId) -> Option<Arc<dyn LyricProvider>> {
         self.entries
             .iter()
-            .find(|entry| {
-                &entry.descriptor.id == id && entry.descriptor.capabilities.lyrics
-            })
+            .find(|entry| &entry.descriptor.id == id && entry.descriptor.capabilities.lyrics)
             .and_then(|entry| entry.lyrics.clone())
     }
 
@@ -146,12 +138,12 @@ impl SourceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::error::SourceErrorKind;
+    use crate::sources::provider::{LyricProvider, MetadataProvider, ProviderContext};
     use crate::sources::{
         LookupOutcome, MetadataQuery, MetadataSearchPage, PageRequest, SourceCapabilities,
         SourceError, SourceIcon,
     };
-    use crate::sources::error::SourceErrorKind;
-    use crate::sources::provider::{LyricProvider, MetadataProvider, ProviderContext};
     use crate::sources::{LyricQuery, MetadataCandidate};
 
     struct FakeMetadata {
@@ -344,7 +336,10 @@ mod tests {
             .map(|d| d.id.as_str())
             .collect();
         assert_eq!(lyric, vec!["lrclib", "netease"]);
-        assert_eq!(SourceRegistry::default_metadata(), SourceId::new("musicbrainz"));
+        assert_eq!(
+            SourceRegistry::default_metadata(),
+            SourceId::new("musicbrainz")
+        );
         assert_eq!(SourceRegistry::default_lyrics(), SourceId::new("lrclib"));
 
         let mb = registry.metadata_sources()[0].clone();

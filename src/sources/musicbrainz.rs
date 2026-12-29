@@ -70,10 +70,7 @@ impl MetadataProvider for MusicBrainzProvider {
 
     fn validate(&self, _ctx: &ProviderContext, query: &MetadataQuery) -> Result<(), SourceError> {
         if query.title.trim().is_empty() || query.artist.trim().is_empty() {
-            Err(SourceError::new(
-                source_id(),
-                SourceErrorKind::InvalidQuery,
-            ))
+            Err(SourceError::new(source_id(), SourceErrorKind::InvalidQuery))
         } else {
             Ok(())
         }
@@ -87,13 +84,8 @@ impl MetadataProvider for MusicBrainzProvider {
     ) -> Result<MetadataSearchPage, SourceError> {
         self.validate(ctx, query)?;
         let offset = (page.page as u32).saturating_mul(page.page_size);
-        let result = musicbrainz::search(
-            &query.title,
-            &query.artist,
-            offset,
-            page.page_size,
-        )
-        .map_err(|message| map_musicbrainz_error(&source_id(), message))?;
+        let result = musicbrainz::search(&query.title, &query.artist, offset, page.page_size)
+            .map_err(|message| map_musicbrainz_error(&source_id(), message))?;
         let candidates = result
             .candidates
             .into_iter()
@@ -113,11 +105,7 @@ impl MetadataProvider for MusicBrainzProvider {
         })
     }
 
-    fn thumbnail(
-        &self,
-        _ctx: &ProviderContext,
-        candidate: &MetadataCandidate,
-    ) -> Option<Vec<u8>> {
+    fn thumbnail(&self, _ctx: &ProviderContext, candidate: &MetadataCandidate) -> Option<Vec<u8>> {
         if candidate.source != source_id() {
             return None;
         }

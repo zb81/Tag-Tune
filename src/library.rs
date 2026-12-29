@@ -60,7 +60,11 @@ impl SongEntry {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| file_name.clone());
         let title = title.trim();
-        let title = if title.is_empty() { stem } else { title.to_string() };
+        let title = if title.is_empty() {
+            stem
+        } else {
+            title.to_string()
+        };
         let artist = artist.trim().to_string();
         let search_key = format!(
             "{}\n{}\n{}",
@@ -117,7 +121,11 @@ impl SongEntry {
 
     /// Secondary line shown under the title: the artist, or the file name when untagged.
     pub fn subtitle(&self) -> &str {
-        if self.artist.is_empty() { &self.file_name } else { &self.artist }
+        if self.artist.is_empty() {
+            &self.file_name
+        } else {
+            &self.artist
+        }
     }
 
     /// Whether the row matches a lower-cased search query (title, artist or file name).
@@ -216,7 +224,11 @@ fn lyrics_index(dir: &Path) -> HashMap<String, PathBuf> {
         let is_supported = path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| LYRIC_EXTENSIONS.iter().any(|allowed| allowed.eq_ignore_ascii_case(ext)));
+            .is_some_and(|ext| {
+                LYRIC_EXTENSIONS
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+            });
         if !is_supported {
             continue;
         }
@@ -311,10 +323,8 @@ mod tests {
     impl TempDir {
         fn new() -> Self {
             let id = NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "tag-tune-library-{}-{id}",
-                std::process::id()
-            ));
+            let path =
+                std::env::temp_dir().join(format!("tag-tune-library-{}-{id}", std::process::id()));
             fs::create_dir_all(&path).unwrap();
             Self { path }
         }
@@ -339,11 +349,21 @@ mod tests {
 
     #[test]
     fn natural_order_compares_numbers_by_value() {
-        let mut names = vec!["10 - Ten.flac", "2 - Two.flac", "1 - One.flac", "02 - Two b.flac"];
+        let mut names = vec![
+            "10 - Ten.flac",
+            "2 - Two.flac",
+            "1 - One.flac",
+            "02 - Two b.flac",
+        ];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(
             names,
-            vec!["1 - One.flac", "2 - Two.flac", "02 - Two b.flac", "10 - Ten.flac"]
+            vec![
+                "1 - One.flac",
+                "2 - Two.flac",
+                "02 - Two b.flac",
+                "10 - Ten.flac"
+            ]
         );
         assert_eq!(natural_cmp("a/b", "A/c"), Ordering::Less);
     }
@@ -396,7 +416,10 @@ mod tests {
         assert_eq!(find_lyrics(&other), None);
 
         // Unrelated `cover.jpg`/`notes.txt` files in the same folder are ignored.
-        assert_eq!(find_lyrics(&dir.copy_fixture("sample.flac", "cover.flac")), None);
+        assert_eq!(
+            find_lyrics(&dir.copy_fixture("sample.flac", "cover.flac")),
+            None
+        );
     }
 
     #[test]

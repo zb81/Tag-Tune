@@ -2,8 +2,8 @@
 
 use super::provider::{LyricProvider, ProviderContext};
 use super::{
-    LyricCandidate, LyricQuery, SourceCapabilities, SourceDescriptor, SourceError,
-    SourceErrorKind, SourceIcon, SourceId,
+    LyricCandidate, LyricQuery, SourceCapabilities, SourceDescriptor, SourceError, SourceErrorKind,
+    SourceIcon, SourceId,
 };
 use crate::lrclib::LrclibError;
 
@@ -49,10 +49,7 @@ impl LyricProvider for LrclibProvider {
 
     fn validate(&self, _ctx: &ProviderContext, query: &LyricQuery) -> Result<(), SourceError> {
         if query.title.trim().is_empty() {
-            Err(SourceError::new(
-                source_id(),
-                SourceErrorKind::InvalidQuery,
-            ))
+            Err(SourceError::new(source_id(), SourceErrorKind::InvalidQuery))
         } else {
             Ok(())
         }

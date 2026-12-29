@@ -36,7 +36,9 @@ pub fn descriptor() -> SourceDescriptor {
 
 pub fn map_netease_error(source: &SourceId, err: NeteaseError) -> SourceError {
     match err {
-        NeteaseError::LoginRequired => SourceError::new(source.clone(), SourceErrorKind::LoginRequired),
+        NeteaseError::LoginRequired => {
+            SourceError::new(source.clone(), SourceErrorKind::LoginRequired)
+        }
         NeteaseError::NotAuthorized(detail) => {
             SourceError::with_detail(source.clone(), SourceErrorKind::NotAuthorized, detail)
         }
@@ -82,10 +84,7 @@ impl MetadataProvider for NeteaseProvider {
 
     fn validate(&self, ctx: &ProviderContext, query: &MetadataQuery) -> Result<(), SourceError> {
         if query.title.trim().is_empty() {
-            return Err(SourceError::new(
-                source_id(),
-                SourceErrorKind::InvalidQuery,
-            ));
+            return Err(SourceError::new(source_id(), SourceErrorKind::InvalidQuery));
         }
         if ctx.auth.access_token.trim().is_empty() {
             return Err(SourceError::new(
@@ -131,11 +130,7 @@ impl MetadataProvider for NeteaseProvider {
         })
     }
 
-    fn thumbnail(
-        &self,
-        _ctx: &ProviderContext,
-        candidate: &MetadataCandidate,
-    ) -> Option<Vec<u8>> {
+    fn thumbnail(&self, _ctx: &ProviderContext, candidate: &MetadataCandidate) -> Option<Vec<u8>> {
         if candidate.source != source_id() {
             return None;
         }
@@ -177,10 +172,7 @@ impl LyricProvider for NeteaseProvider {
 
     fn validate(&self, ctx: &ProviderContext, query: &LyricQuery) -> Result<(), SourceError> {
         if query.title.trim().is_empty() {
-            return Err(SourceError::new(
-                source_id(),
-                SourceErrorKind::InvalidQuery,
-            ));
+            return Err(SourceError::new(source_id(), SourceErrorKind::InvalidQuery));
         }
         if ctx.auth.access_token.trim().is_empty() {
             return Err(SourceError::new(

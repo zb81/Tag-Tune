@@ -113,12 +113,7 @@ pub fn search_url(track_name: &str, artist_name: &str, album_name: &str) -> Stri
     search_url_with(API_BASE, track_name, artist_name, album_name)
 }
 
-fn search_url_with(
-    base: &str,
-    track_name: &str,
-    artist_name: &str,
-    album_name: &str,
-) -> String {
+fn search_url_with(base: &str, track_name: &str, artist_name: &str, album_name: &str) -> String {
     let mut url = format!("{base}?track_name={}", percent_encode(track_name.trim()));
     let artist = artist_name.trim();
     if !artist.is_empty() {
@@ -298,7 +293,10 @@ mod tests {
         assert_eq!(synced.duration_secs, Some(274.0));
         assert!(synced.has_synced_lyrics());
         assert!(synced.has_lyrics());
-        assert_eq!(synced.lyrics(), Some("[00:00.00]乌鸦 synced\n[00:10.00]第二行"));
+        assert_eq!(
+            synced.lyrics(),
+            Some("[00:00.00]乌鸦 synced\n[00:10.00]第二行")
+        );
 
         let plain = &candidates[1];
         assert!(!plain.has_synced_lyrics());
@@ -459,13 +457,32 @@ mod tests {
         stop_mock_server(&state);
 
         assert_eq!(candidates.len(), 3);
-        assert_eq!(candidates[0].lyrics(), Some("[00:00.00]乌鸦 synced\n[00:10.00]第二行"));
+        assert_eq!(
+            candidates[0].lyrics(),
+            Some("[00:00.00]乌鸦 synced\n[00:10.00]第二行")
+        );
         let requests = state.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0].contains("GET /api/search?track_name=%E4%B9%8C%E9%B8%A6"), "{}", requests[0]);
-        assert!(requests[0].contains("&artist_name=%E8%AE%B8%E5%B5%A9"), "{}", requests[0]);
-        assert!(requests[0].contains("&album_name=%E5%91%BC%E5%90%B8%E4%B9%8B%E9%87%8E"), "{}", requests[0]);
-        assert!(requests[0].contains("User-Agent: Tag-Tune/0.1.0"), "{}", requests[0]);
+        assert!(
+            requests[0].contains("GET /api/search?track_name=%E4%B9%8C%E9%B8%A6"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("&artist_name=%E8%AE%B8%E5%B5%A9"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("&album_name=%E5%91%BC%E5%90%B8%E4%B9%8B%E9%87%8E"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[0].contains("User-Agent: Tag-Tune/0.1.0"),
+            "{}",
+            requests[0]
+        );
     }
 
     #[test]

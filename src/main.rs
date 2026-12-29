@@ -57,9 +57,9 @@ fn main() {
                     });
                     view
                 }
-                None => cx.new(|cx| {
-                    TagTuneApp::new_with_settings(window, cx, initial_settings.clone())
-                }),
+                None => {
+                    cx.new(|cx| TagTuneApp::new_with_settings(window, cx, initial_settings.clone()))
+                }
             }
         })
         .detach_and_log_err(cx);

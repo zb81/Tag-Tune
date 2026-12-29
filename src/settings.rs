@@ -314,7 +314,10 @@ pub fn parse_dotenv(text: &str) -> BTreeMap<String, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        let line = line
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(line);
         let Some((key, raw_value)) = line.split_once('=') else {
             continue;
         };
@@ -375,7 +378,9 @@ fn load_dotenv_from_paths(paths: &[PathBuf]) -> (String, String) {
             app_id = value.to_string();
         }
         if private_key.is_empty()
-            && let Some(value) = values.get(NETEASE_PRIVATE_KEY_ENV).map(|value| value.trim())
+            && let Some(value) = values
+                .get(NETEASE_PRIVATE_KEY_ENV)
+                .map(|value| value.trim())
             && !value.is_empty()
         {
             private_key = value.to_string();
@@ -512,19 +517,46 @@ mod tests {
         assert_eq!(language_from_locale(Some("en-US")), Language::En);
         assert_eq!(language_from_locale(Some("ja-JP")), Language::En);
         assert_eq!(language_from_locale(None), Language::En);
-        assert_eq!(LanguagePreference::System.resolve_for_locale(Some("zh-CN")), Language::Zh);
-        assert_eq!(LanguagePreference::System.resolve_for_locale(Some("zh-TW")), Language::ZhHant);
-        assert_eq!(LanguagePreference::System.resolve_for_locale(Some("en-GB")), Language::En);
-        assert_eq!(LanguagePreference::En.resolve_for_locale(Some("zh-CN")), Language::En);
-        assert_eq!(LanguagePreference::Zh.resolve_for_locale(Some("en-US")), Language::Zh);
-        assert_eq!(LanguagePreference::ZhHant.resolve_for_locale(Some("en-US")), Language::ZhHant);
+        assert_eq!(
+            LanguagePreference::System.resolve_for_locale(Some("zh-CN")),
+            Language::Zh
+        );
+        assert_eq!(
+            LanguagePreference::System.resolve_for_locale(Some("zh-TW")),
+            Language::ZhHant
+        );
+        assert_eq!(
+            LanguagePreference::System.resolve_for_locale(Some("en-GB")),
+            Language::En
+        );
+        assert_eq!(
+            LanguagePreference::En.resolve_for_locale(Some("zh-CN")),
+            Language::En
+        );
+        assert_eq!(
+            LanguagePreference::Zh.resolve_for_locale(Some("en-US")),
+            Language::Zh
+        );
+        assert_eq!(
+            LanguagePreference::ZhHant.resolve_for_locale(Some("en-US")),
+            Language::ZhHant
+        );
 
         assert_eq!(Language::En.chinese_variant(), None);
-        assert_eq!(Language::Zh.chinese_variant(), Some(crate::chinese::ChineseVariant::Simplified));
-        assert_eq!(Language::ZhHant.chinese_variant(), Some(crate::chinese::ChineseVariant::Traditional));
+        assert_eq!(
+            Language::Zh.chinese_variant(),
+            Some(crate::chinese::ChineseVariant::Simplified)
+        );
+        assert_eq!(
+            Language::ZhHant.chinese_variant(),
+            Some(crate::chinese::ChineseVariant::Traditional)
+        );
 
         assert_eq!(AppearancePreference::System.resolve(true), Appearance::Dark);
-        assert_eq!(AppearancePreference::System.resolve(false), Appearance::Light);
+        assert_eq!(
+            AppearancePreference::System.resolve(false),
+            Appearance::Light
+        );
         assert_eq!(AppearancePreference::Dark.resolve(false), Appearance::Dark);
         assert_eq!(AppearancePreference::Light.resolve(true), Appearance::Light);
     }
@@ -538,10 +570,22 @@ mod tests {
             assert!(theme.light_theme_name().is_some(), "{theme:?}");
             assert!(theme.dark_theme_name().is_some(), "{theme:?}");
         }
-        assert_eq!(ColorTheme::Catppuccin.light_theme_name(), Some("Catppuccin Latte"));
-        assert_eq!(ColorTheme::Catppuccin.dark_theme_name(), Some("Catppuccin Mocha"));
-        assert_eq!(ColorTheme::Solarized.light_theme_name(), Some("Solarized Light"));
-        assert_eq!(ColorTheme::Solarized.dark_theme_name(), Some("Solarized Dark"));
+        assert_eq!(
+            ColorTheme::Catppuccin.light_theme_name(),
+            Some("Catppuccin Latte")
+        );
+        assert_eq!(
+            ColorTheme::Catppuccin.dark_theme_name(),
+            Some("Catppuccin Mocha")
+        );
+        assert_eq!(
+            ColorTheme::Solarized.light_theme_name(),
+            Some("Solarized Light")
+        );
+        assert_eq!(
+            ColorTheme::Solarized.dark_theme_name(),
+            Some("Solarized Dark")
+        );
     }
 
     #[test]
@@ -614,9 +658,14 @@ mod tests {
              EMPTY=\n\
              NO_EQUALS\n",
         );
-        assert_eq!(values.get("TAG_TUNE_NETEASE_APP_ID").map(String::as_str), Some("app-123"));
         assert_eq!(
-            values.get("TAG_TUNE_NETEASE_PRIVATE_KEY").map(String::as_str),
+            values.get("TAG_TUNE_NETEASE_APP_ID").map(String::as_str),
+            Some("app-123")
+        );
+        assert_eq!(
+            values
+                .get("TAG_TUNE_NETEASE_PRIVATE_KEY")
+                .map(String::as_str),
             Some("a=b==")
         );
         assert_eq!(values.get("OTHER").map(String::as_str), Some("x y"));
@@ -692,7 +741,10 @@ mod tests {
         let hant_path = temp_path("settings-hant.json");
         hant.save_to(&hant_path).unwrap();
         let hant_text = fs::read_to_string(&hant_path).unwrap();
-        assert!(hant_text.contains("\"language\": \"zh-hant\""), "{hant_text}");
+        assert!(
+            hant_text.contains("\"language\": \"zh-hant\""),
+            "{hant_text}"
+        );
         assert_eq!(Settings::load_from(&hant_path).unwrap(), hant);
         let alias_path = temp_path("settings-hant-alias.json");
         fs::create_dir_all(alias_path.parent().unwrap()).unwrap();
@@ -707,9 +759,18 @@ mod tests {
         Settings::default().save_to(&defaults_path).unwrap();
         let defaults_text = fs::read_to_string(&defaults_path).unwrap();
         assert!(defaults_text.contains("\"medium\""), "{defaults_text}");
-        assert!(defaults_text.contains("\"language\": \"system\""), "{defaults_text}");
-        assert!(defaults_text.contains("\"appearance\": \"system\""), "{defaults_text}");
-        assert_eq!(Settings::load_from(&defaults_path).unwrap(), Settings::default());
+        assert!(
+            defaults_text.contains("\"language\": \"system\""),
+            "{defaults_text}"
+        );
+        assert!(
+            defaults_text.contains("\"appearance\": \"system\""),
+            "{defaults_text}"
+        );
+        assert_eq!(
+            Settings::load_from(&defaults_path).unwrap(),
+            Settings::default()
+        );
 
         // Missing or partial JSON falls back to field defaults.
         let partial = temp_path("partial.json");
